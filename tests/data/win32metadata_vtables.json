@@ -1,0 +1,948 @@
+{
+ "interfaces": {
+  "IBackgroundCopyManager": {
+   "base": "IUnknown",
+   "iid": "{5CE34C0D-0DC9-4C1F-897C-DAA1B78CEE7C}",
+   "methods": [
+    {
+     "name": "CreateJob",
+     "params": [
+      [
+       "DisplayName",
+       "ptr"
+      ],
+      [
+       "Type",
+       "4"
+      ],
+      [
+       "pJobId",
+       "ptr"
+      ],
+      [
+       "ppJob",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "GetJob",
+     "params": [
+      [
+       "jobID",
+       "ptr"
+      ],
+      [
+       "ppJob",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "EnumJobs",
+     "params": [
+      [
+       "dwFlags",
+       "4"
+      ],
+      [
+       "ppEnum",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "GetErrorDescription",
+     "params": [
+      [
+       "hResult",
+       "4"
+      ],
+      [
+       "LanguageId",
+       "4"
+      ],
+      [
+       "pErrorDescription",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    }
+   ],
+   "namespace": "Windows.Win32.Networking.BackgroundIntelligentTransferService"
+  },
+  "IClassFactory": {
+   "base": "IUnknown",
+   "iid": "{00000001-0000-0000-C000-000000000046}",
+   "methods": [
+    {
+     "name": "CreateInstance",
+     "params": [
+      [
+       "pUnkOuter",
+       "ptr"
+      ],
+      [
+       "riid",
+       "ptr"
+      ],
+      [
+       "ppvObject",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "LockServer",
+     "params": [
+      [
+       "fLock",
+       "4"
+      ]
+     ],
+     "return": "4"
+    }
+   ],
+   "namespace": "Windows.Win32.System.Com"
+  },
+  "IDispatch": {
+   "base": "IUnknown",
+   "iid": "{00020400-0000-0000-C000-000000000046}",
+   "methods": [
+    {
+     "name": "GetTypeInfoCount",
+     "params": [
+      [
+       "pctinfo",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "GetTypeInfo",
+     "params": [
+      [
+       "iTInfo",
+       "4"
+      ],
+      [
+       "lcid",
+       "4"
+      ],
+      [
+       "ppTInfo",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "GetIDsOfNames",
+     "params": [
+      [
+       "riid",
+       "ptr"
+      ],
+      [
+       "rgszNames",
+       "ptr"
+      ],
+      [
+       "cNames",
+       "4"
+      ],
+      [
+       "lcid",
+       "4"
+      ],
+      [
+       "rgDispId",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "Invoke",
+     "params": [
+      [
+       "dispIdMember",
+       "4"
+      ],
+      [
+       "riid",
+       "ptr"
+      ],
+      [
+       "lcid",
+       "4"
+      ],
+      [
+       "wFlags",
+       "2"
+      ],
+      [
+       "pDispParams",
+       "ptr"
+      ],
+      [
+       "pVarResult",
+       "ptr"
+      ],
+      [
+       "pExcepInfo",
+       "ptr"
+      ],
+      [
+       "puArgErr",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    }
+   ],
+   "namespace": "Windows.Win32.System.Com"
+  },
+  "ITaskService": {
+   "base": "IDispatch",
+   "iid": "{2FABA4C7-4DA9-4013-9697-20CC3FD40F85}",
+   "methods": [
+    {
+     "name": "GetFolder",
+     "params": [
+      [
+       "path",
+       "ptr"
+      ],
+      [
+       "ppFolder",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "GetRunningTasks",
+     "params": [
+      [
+       "flags",
+       "4"
+      ],
+      [
+       "ppRunningTasks",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "NewTask",
+     "params": [
+      [
+       "flags",
+       "4"
+      ],
+      [
+       "ppDefinition",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "Connect",
+     "params": [
+      [
+       "serverName",
+       "struct:VARIANT"
+      ],
+      [
+       "user",
+       "struct:VARIANT"
+      ],
+      [
+       "domain",
+       "struct:VARIANT"
+      ],
+      [
+       "password",
+       "struct:VARIANT"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "get_Connected",
+     "params": [
+      [
+       "pConnected",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "get_TargetServer",
+     "params": [
+      [
+       "pServer",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "get_ConnectedUser",
+     "params": [
+      [
+       "pUser",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "get_ConnectedDomain",
+     "params": [
+      [
+       "pDomain",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "get_HighestVersion",
+     "params": [
+      [
+       "pVersion",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    }
+   ],
+   "namespace": "Windows.Win32.System.TaskScheduler"
+  },
+  "IUnknown": {
+   "base": null,
+   "iid": "{00000000-0000-0000-C000-000000000046}",
+   "methods": [
+    {
+     "name": "QueryInterface",
+     "params": [
+      [
+       "riid",
+       "ptr"
+      ],
+      [
+       "ppvObject",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "AddRef",
+     "params": [],
+     "return": "4"
+    },
+    {
+     "name": "Release",
+     "params": [],
+     "return": "4"
+    }
+   ],
+   "namespace": "Windows.Win32.System.Com"
+  },
+  "IWbemLocator": {
+   "base": "IUnknown",
+   "iid": "{DC12A687-737F-11CF-884D-00AA004B2E24}",
+   "methods": [
+    {
+     "name": "ConnectServer",
+     "params": [
+      [
+       "strNetworkResource",
+       "ptr"
+      ],
+      [
+       "strUser",
+       "ptr"
+      ],
+      [
+       "strPassword",
+       "ptr"
+      ],
+      [
+       "strLocale",
+       "ptr"
+      ],
+      [
+       "lSecurityFlags",
+       "4"
+      ],
+      [
+       "strAuthority",
+       "ptr"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "ppNamespace",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    }
+   ],
+   "namespace": "Windows.Win32.System.Wmi"
+  },
+  "IWbemServices": {
+   "base": "IUnknown",
+   "iid": "{9556DC99-828C-11CF-A37E-00AA003240C7}",
+   "methods": [
+    {
+     "name": "OpenNamespace",
+     "params": [
+      [
+       "strNamespace",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "ppWorkingNamespace",
+       "ptr"
+      ],
+      [
+       "ppResult",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "CancelAsyncCall",
+     "params": [
+      [
+       "pSink",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "QueryObjectSink",
+     "params": [
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "ppResponseHandler",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "GetObject",
+     "params": [
+      [
+       "strObjectPath",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "ppObject",
+       "ptr"
+      ],
+      [
+       "ppCallResult",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "GetObjectAsync",
+     "params": [
+      [
+       "strObjectPath",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "pResponseHandler",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "PutClass",
+     "params": [
+      [
+       "pObject",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "ppCallResult",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "PutClassAsync",
+     "params": [
+      [
+       "pObject",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "pResponseHandler",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "DeleteClass",
+     "params": [
+      [
+       "strClass",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "ppCallResult",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "DeleteClassAsync",
+     "params": [
+      [
+       "strClass",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "pResponseHandler",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "CreateClassEnum",
+     "params": [
+      [
+       "strSuperclass",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "ppEnum",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "CreateClassEnumAsync",
+     "params": [
+      [
+       "strSuperclass",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "pResponseHandler",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "PutInstance",
+     "params": [
+      [
+       "pInst",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "ppCallResult",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "PutInstanceAsync",
+     "params": [
+      [
+       "pInst",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "pResponseHandler",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "DeleteInstance",
+     "params": [
+      [
+       "strObjectPath",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "ppCallResult",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "DeleteInstanceAsync",
+     "params": [
+      [
+       "strObjectPath",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "pResponseHandler",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "CreateInstanceEnum",
+     "params": [
+      [
+       "strFilter",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "ppEnum",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "CreateInstanceEnumAsync",
+     "params": [
+      [
+       "strFilter",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "pResponseHandler",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "ExecQuery",
+     "params": [
+      [
+       "strQueryLanguage",
+       "ptr"
+      ],
+      [
+       "strQuery",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "ppEnum",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "ExecQueryAsync",
+     "params": [
+      [
+       "strQueryLanguage",
+       "ptr"
+      ],
+      [
+       "strQuery",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "pResponseHandler",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "ExecNotificationQuery",
+     "params": [
+      [
+       "strQueryLanguage",
+       "ptr"
+      ],
+      [
+       "strQuery",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "ppEnum",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "ExecNotificationQueryAsync",
+     "params": [
+      [
+       "strQueryLanguage",
+       "ptr"
+      ],
+      [
+       "strQuery",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "pResponseHandler",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "ExecMethod",
+     "params": [
+      [
+       "strObjectPath",
+       "ptr"
+      ],
+      [
+       "strMethodName",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "pInParams",
+       "ptr"
+      ],
+      [
+       "ppOutParams",
+       "ptr"
+      ],
+      [
+       "ppCallResult",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    },
+    {
+     "name": "ExecMethodAsync",
+     "params": [
+      [
+       "strObjectPath",
+       "ptr"
+      ],
+      [
+       "strMethodName",
+       "ptr"
+      ],
+      [
+       "lFlags",
+       "4"
+      ],
+      [
+       "pCtx",
+       "ptr"
+      ],
+      [
+       "pInParams",
+       "ptr"
+      ],
+      [
+       "pResponseHandler",
+       "ptr"
+      ]
+     ],
+     "return": "4"
+    }
+   ],
+   "namespace": "Windows.Win32.System.Wmi"
+  }
+ },
+ "source": "win32metadata 63.0.31: Windows.Win32.winmd from the windows-bindgen 0.66.0 crate (MIT OR Apache-2.0, Copyright (c) Microsoft Corporation)"
+}

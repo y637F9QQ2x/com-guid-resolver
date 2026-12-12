@@ -3,7 +3,7 @@
 Usage::
 
     python tools/gen_guid_db.py WINMD OUTPUT.json.gz [--source TEXT] [--interfaces OUT.json.gz]
-                                [--apis-db OUT.json.gz] [--vtables OUT.json] [--apis OUT.json]
+                                [--apis-db OUT.json.gz] [--vtables OUT.json] [--apis OUT.json.gz]
 
 ``WINMD`` is ``Windows.Win32.winmd`` from the win32metadata project.  The
 bundled files were produced from the copy that Microsoft redistributes in the
@@ -32,13 +32,15 @@ struct, union, enum and typedef those signatures reach.  ``--apis-db`` writes
 the argument roles of every exported function that takes a GUID (CLSID, IID,
 LIBID, service ID, FOLDERID_ ...) or hands out an interface pointer (through an
 out-parameter or as its return value).  ``--vtables`` and ``--apis`` write the
-snapshots that the tests compare the core's tables with.  All JSON output is
-deterministic for a given input file.
+snapshots that the tests compare the core's tables with (gzip-compressed, with
+mtime 0, when the path ends in ``.gz``).  All JSON output is deterministic for
+a given input file.
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import importlib
 import json
@@ -66,6 +68,7 @@ _errors = importlib.import_module(f"{_PKG}.core.errors")
 _reader = importlib.import_module(f"{_PKG}.core.reader")
 _guid = importlib.import_module(f"{_PKG}.core.guid")
 _database = importlib.import_module(f"{_PKG}.core.database")
+_storage = importlib.import_module(f"{_PKG}.storage")
 
 ParseError = _errors.ParseError
 ByteReader = _reader.ByteReader
@@ -1164,11 +1167,17 @@ class VtableReader:
 
 
 def _write_document(path: Path, document: dict) -> bytes:
-    """Write ``document`` like the core does (compact ASCII JSON, gzip for ``.gz``); returns the JSON bytes."""
+    """Write ``document`` like the plugin does (compact ASCII JSON, gzip for ``.gz``); returns the JSON bytes."""
     jsonio = importlib.import_module(f"{_PKG}.core.jsonio")
     data = jsonio.encode_json(document, compress=False)
-    jsonio.write_file_atomic(path, jsonio.encode_json(document, compress=True) if path.suffix == ".gz" else data)
+    _storage.write_file_atomic(path, jsonio.encode_json(document, compress=True) if path.suffix == ".gz" else data)
     return data
+
+
+def _write_snapshot(path: Path, snapshot: dict) -> None:
+    """Write a test snapshot as indented, sorted JSON with LF line ends; gzip (level 9, mtime 0) for ``.gz``."""
+    data = (json.dumps(snapshot, indent=1, sort_keys=True) + "\n").encode("utf-8")
+    path.write_bytes(gzip.compress(data, compresslevel=9, mtime=0) if path.suffix == ".gz" else data)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1191,7 +1200,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     keys = property_keys(extractor, Attributes(extractor))
     source = args.source or f"win32metadata {args.winmd.name} sha256:{digest}"
     db = build_database(records, source, keys)
-    db.save(args.output)
+    _storage.save_database(db, args.output)
     document = db.to_bytes(compress=False)
     print(f"{args.winmd}: metadata {md.version}, sha256 {digest}")
     for key, value in database_stats(db).items():
@@ -1221,7 +1230,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             iids = [guid for guid, info in db.find_name(name) if info.kind == "IID"]
             described["iid"] = str(iids[0]) if iids else None
             snapshot["interfaces"][name] = described
-        args.vtables.write_text(json.dumps(snapshot, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        _write_snapshot(args.vtables, snapshot)
         print(f"wrote {args.vtables}: {len(snapshot['interfaces'])} interfaces")
 
     if args.apis is not None:
@@ -1229,7 +1238,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         wanted = [name for name in comcalls.API_SPECS if name != comcalls.QUERY_INTERFACE]
         functions = VtableReader(extractor).functions(wanted)
         snapshot = {"source": source, "functions": functions, "missing": sorted(set(wanted) - set(functions))}
-        args.apis.write_text(json.dumps(snapshot, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        _write_snapshot(args.apis, snapshot)
         print(f"wrote {args.apis}: {len(functions)} functions; not in the metadata: {snapshot['missing']}")
     return 0
 

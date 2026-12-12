@@ -1,10 +1,17 @@
-Third-party notice for com_guid/data/guids.json.gz
+Third-party notice for the data generated from win32metadata
 
-The GUID values and names in guids.json.gz were extracted from Windows.Win32.winmd
-(win32metadata 63.0.31) as redistributed by Microsoft in the windows-bindgen 0.66.0
-crate (https://github.com/microsoft/windows-rs), which licenses the file under
-"MIT OR Apache-2.0". This project uses it under the MIT license, reproduced below
-from the crate's license-mit file.
+Files: com_guid/data/guids.json.gz, com_guid/data/interfaces.json.gz,
+com_guid/data/apis.json.gz, tests/data/win32metadata_vtables.json and
+tests/data/win32metadata_apis.json.gz.
+
+The GUID values and names, interface definitions, type definitions and API
+parameter data in these files were extracted from Windows.Win32.winmd
+(win32metadata 63.0.31, https://github.com/microsoft/win32metadata) as
+redistributed by Microsoft in the windows-bindgen 0.66.0 crate
+(https://github.com/microsoft/windows-rs), whose default/readme.md states that
+the .winmd files in that folder "are licensed via MIT or Apache-2.0". This
+project uses the data under the MIT license, reproduced below from the crate's
+license-mit file. With thanks to Microsoft for publishing the metadata.
 
 ----------------------------------------------------------------------------
 

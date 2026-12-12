@@ -6,7 +6,9 @@ import binaryninja as bn
 import pytest
 
 import comsample as cs
-from com_guid import plugin
+from com_guid import bn_adapter as adapter
+from com_guid import plugin, storage
+from com_guid.core import database as core_database
 from com_guid.core.database import GUIDDatabase, GUIDInfo
 
 
@@ -75,7 +77,7 @@ def test_task_errors_reach_the_ui(monkeypatch):
     monkeypatch.setattr(plugin.adapter, "run", explode)
     bn.STATE["ui"] = True
     plugin.ResolveTask(cs.build_view(), "t").start()
-    assert bn.MESSAGES[-1][1].startswith("t failed: boom") and bn.MESSAGES[-1][3] == bn.MessageBoxIcon.ErrorIcon
+    assert bn.MESSAGES[-1][1].startswith("<p>t failed: boom") and bn.MESSAGES[-1][3] == bn.MessageBoxIcon.ErrorIcon
 
 
 def test_cancelled_task_tells_the_ui():
@@ -83,7 +85,7 @@ def test_cancelled_task_tells_the_ui():
     task = plugin.ResolveTask(cs.build_view(), "t")
     task.cancelled = True
     task.start()
-    assert bn.MESSAGES[-1][1] == "t: cancelled; nothing was changed"
+    assert bn.MESSAGES[-1][1] == "<p>t: cancelled; nothing was changed</p>"
 
 
 # --------------------------------------------------------------------------- per-address commands
@@ -95,7 +97,7 @@ def test_identify_command_changes_nothing():
     assert text.endswith("IID_IMediaControl, LIBID_QuartzNetTypeLib") and bv.mutations == []
     bn.STATE["ui"] = True
     plugin.identify_command(bv, cs.guid_address(cs.CLSID_WBEMLOCATOR))
-    assert bn.MESSAGES[-1][1].endswith("CLSID_WbemLocator")
+    assert bn.MESSAGES[-1][1].endswith("CLSID_WbemLocator</p>")
 
 
 def test_define_guid_refuses_code_without_confirmation():
@@ -116,7 +118,7 @@ def test_define_guid_refuses_code_without_confirmation():
 
 def test_name_guid_command_saves_to_the_first_database(registered, tmp_path):
     path = tmp_path / "mine.json"
-    GUIDDatabase([(cs.UNKNOWN_IID, GUIDInfo("Old", "IID"))], source="mine").save(path)
+    storage.save_database(GUIDDatabase([(cs.UNKNOWN_IID, GUIDInfo("Old", "IID"))], source="mine"), path)
     set_paths([str(path), str(tmp_path / "other.json")])
     bv = cs.build_view()
     address = cs.guid_address(cs.UNKNOWN_CLSID)
@@ -124,7 +126,7 @@ def test_name_guid_command_saves_to_the_first_database(registered, tmp_path):
     bn.queue_response("get_text_line_input", "CLSID_SampleImplant")
     text = plugin.name_guid_command(bv, address)
     assert text.startswith(f"Saved {cs.UNKNOWN_CLSID} as CLSID_SampleImplant in {path}.")
-    saved = GUIDDatabase.load(path)
+    saved = storage.load_database(path)
     assert saved.lookup(cs.UNKNOWN_CLSID) == GUIDInfo("SampleImplant", "CLSID") and saved.source == "mine"
     assert saved.lookup(cs.UNKNOWN_IID) == GUIDInfo("Old", "IID")
     assert bv.get_symbol_at(address).name == "CLSID_SampleImplant"  # applied right away
@@ -137,7 +139,7 @@ def test_name_guid_command_creates_a_database_file(registered, tmp_path):
     bn.queue_response("get_text_line_input", "SID_MyService")
     bn.queue_response("get_save_filename_input", str(path))
     plugin.name_guid_command(bv, cs.guid_address(cs.UNKNOWN_IID))
-    assert GUIDDatabase.load(path).lookup(cs.UNKNOWN_IID) == GUIDInfo("SID_MyService", "GUID")
+    assert storage.load_database(path).lookup(cs.UNKNOWN_IID) == GUIDInfo("SID_MyService", "GUID")
     assert bn.Settings().get_string_list(f"{plugin.SETTINGS_GROUP}.databasePaths") == [str(path)]
     assert bv.get_symbol_at(cs.guid_address(cs.UNKNOWN_IID)).name == "SID_MyService"
 
@@ -167,6 +169,7 @@ def test_name_guid_command_cancel_and_errors(registered, tmp_path):
     bn.queue_response("get_choice_input", 0)
     bn.queue_response("get_text_line_input", "IMine")
     assert "could not be written" in plugin.name_guid_command(bv, address)
+    assert not (directory / "sub").exists() and list(directory.iterdir()) == []  # nothing was created
     assert plugin.name_guid_command(bv, cs.BASE + cs.SIZE - 4) is None  # nothing to read
 
 
@@ -184,7 +187,7 @@ def test_name_guid_in_code_saves_but_does_not_define(registered, tmp_path):
                            f"0x{address:x}: 0x{address:x} lies inside the function main.")
     assert "breaks the disassembly" in text and text.endswith("Define GUID Here can still do it.")
     assert address not in bv.data_vars and address not in bv.user_symbols
-    assert GUIDDatabase.load(path).lookup(cs.UNKNOWN_IID).symbol == "IID_IInCode"
+    assert storage.load_database(path).lookup(cs.UNKNOWN_IID).symbol == "IID_IInCode"
 
 
 @pytest.mark.parametrize("answer", [bn.MessageBoxButtonResult.YesButton, bn.MessageBoxButtonResult.NoButton])
@@ -200,7 +203,7 @@ def test_name_guid_in_code_asks_in_the_ui(registered, tmp_path, answer):
     bn.queue_response("show_message_box", answer)
     text = plugin.name_guid_command(bv, address)
     question = next(m for m in bn.MESSAGES if m[2] == bn.MessageBoxButtonSet.YesNoButtonSet)
-    assert "lies inside the function main" in question[1] and question[1].endswith("Define the GUID there anyway?")
+    assert "lies inside the function main" in question[1] and question[1].endswith("Define the GUID there anyway?</p>")
     if answer == bn.MessageBoxButtonResult.YesButton:
         assert bv.user_symbols[address].name == "IID_IInCode" and address in bv.data_vars
         assert "symbol IID_IInCode written" in text
@@ -215,27 +218,28 @@ def test_name_guid_in_code_asks_in_the_ui(registered, tmp_path, answer):
 def test_define_interface_command(query):
     bv = cs.build_view()
     bn.queue_response("get_text_line_input", query)
-    text = plugin.define_interface_command(bv)
-    assert text == "Defined IShellLinkW with its 21 methods." and "IShellLinkW" in bv.user_types
+    task = plugin.define_interface_command(bv)
+    assert task.can_cancel and task.finished
+    assert task.text == "Defined IShellLinkW with its 21 methods." and "IShellLinkW" in bv.user_types
     bn.queue_response("get_text_line_input", "IShellLinkW")
-    assert plugin.define_interface_command(bv) == "IShellLinkW already exists in this view; nothing was changed."
+    assert plugin.define_interface_command(bv).text == "IShellLinkW already exists in this view; nothing was changed."
 
 
 def test_define_interface_command_suggestions_and_failures(monkeypatch):
     bv = cs.build_view()
     assert plugin.define_interface_command(bv) is None
     bn.queue_response("get_text_line_input", "ShellLink")
-    text = plugin.define_interface_command(bv)
+    text = plugin.define_interface_command(bv).text
     assert text.startswith("No interface named ShellLink is bundled. Similar names: IShellLinkA, IShellLinkW")
     bn.queue_response("get_text_line_input", "{11112222-3333-4444-8555-666677778888}")
-    assert plugin.define_interface_command(bv).startswith("No interface named")
+    assert plugin.define_interface_command(bv).text.startswith("No interface named")
 
     def reject(text, *args, **kwargs):
         raise SyntaxError("rejected")
 
     monkeypatch.setattr(bv, "parse_types_from_string", reject)
     bn.queue_response("get_text_line_input", "IStream")
-    assert plugin.define_interface_command(bv) == "IStream could not be defined: IStream (rejected)"
+    assert plugin.define_interface_command(bv).text == "IStream could not be defined: IStream (rejected)"
 
 
 def test_define_interfaces_command_reports_failures(monkeypatch):
@@ -246,7 +250,7 @@ def test_define_interfaces_command_reports_failures(monkeypatch):
 
     monkeypatch.setattr(bv, "parse_types_from_string", reject)
     bn.STATE["ui"] = True
-    text = plugin.define_interfaces_command(bv)
+    text = plugin.define_interfaces_command(bv).text
     assert "failed: IBackgroundCopyJob (rejected)" in text
     assert bn.MESSAGES[-1][3] == bn.MessageBoxIcon.WarningIcon
 
@@ -257,13 +261,13 @@ def test_define_interfaces_command_reports_failures(monkeypatch):
 def test_search_lists_where_the_guids_occur():
     bv = cs.build_view()
     bn.queue_response("get_text_line_input", "WbemLocator")
-    text = plugin.search_command(bv)
+    text = plugin.search_command(bv).text
     address = cs.guid_address(cs.CLSID_WBEMLOCATOR)
     assert f"| CLSID_WbemLocator | CLSID | [0x{address:x}](binaryninja://?expr=0x{address:x}) |" in text
     bn.queue_response("get_text_line_input", "PKEY_Title")
-    assert "## Property keys" in plugin.search_command(bv)
+    assert "## Property keys" in plugin.search_command(bv).text
     bn.queue_response("get_text_line_input", "IID_ID3D")
-    assert "First 100 of " in plugin.search_command(bv)  # the limit is visible
+    assert "First 100 of " in plugin.search_command(bv).text  # the limit is visible
 
 
 def test_database_summary_lists_skipped_files_and_catalog_errors(registered, tmp_path, monkeypatch):
@@ -271,7 +275,7 @@ def test_database_summary_lists_skipped_files_and_catalog_errors(registered, tmp
     bad.write_text(json.dumps({"format": "other"}), encoding="utf-8")
     set_paths([str(bad)])
     monkeypatch.setattr(type(plugin.KNOWN_VTABLES), "error", property(lambda self: "broken file"))
-    text = plugin.database_command(cs.build_view())
+    text = plugin.database_command(cs.build_view()).text
     assert "Extra file skipped:" in text and "not a GUID database" in text
     assert "The bundled interface database could not be loaded: broken file" in text
 
@@ -283,24 +287,26 @@ def test_remove_command(registered):
     bn.STATE["ui"] = True
     assert plugin.remove_command(bv) is None and bv.user_symbols  # the confirmation was answered No
     yes()
-    text = plugin.remove_command(bv)
+    task = plugin.remove_command(bv)
+    assert task.can_cancel and task.finished
+    text = task.text
     assert text.startswith("COM GUID Resolver annotations: removed ") and bv.user_symbols == {}
     bn.STATE["ui"] = False
-    assert "removed 0 symbol(s)" in plugin.remove_command(bv)  # headless: no question, nothing left
+    assert "removed 0 symbol(s)" in plugin.remove_command(bv).text  # headless: no question, nothing left
 
 
 def test_search_for_an_unknown_guid_shows_where_it_occurs():
     bv = cs.build_view()
     bn.queue_response("get_text_line_input", str(cs.UNKNOWN_CLSID))
-    text = plugin.search_command(bv)
+    text = plugin.search_command(bv).text
     address = cs.guid_address(cs.UNKNOWN_CLSID)
     assert f"{cs.UNKNOWN_CLSID} is a valid GUID, but it is not in the database." in text
     assert f"In this view: [0x{address:x}](binaryninja://?expr=0x{address:x})." in text
     absent = "{11112222-3333-4444-8555-666677778888}"
     bn.queue_response("get_text_line_input", absent)
-    assert "Its 16-byte form does not occur in this view." in plugin.search_command(bv)
+    assert "Its 16-byte form does not occur in this view." in plugin.search_command(bv).text
     bn.queue_response("get_text_line_input", "{00000000-0000-0000-0000-000000000000}")
-    assert "The all-zero GUID (GUID_NULL) is not searched for in the view." in plugin.search_command(bv)
+    assert "The all-zero GUID (GUID_NULL) is not searched for in the view." in plugin.search_command(bv).text
     assert bv.mutations == []
 
 
@@ -312,3 +318,92 @@ def test_report_says_call_analysis_is_off(registered):
     reason = "COM call analysis is disabled (setting com_guid.resolveCalls), so no calls were analysed."
     assert reason in markdown and reason in plaintext
     assert "No supported COM API is imported" not in markdown
+
+
+# --------------------------------------------------------------------------- cancelling a removal, database limits
+
+
+def _state_of(bv):
+    return (dict(bv.user_symbols), dict(bv.data_vars), dict(bv.comments), json.dumps(bv.metadata, sort_keys=True),
+            [(dict(f.user_vars), dict(f.comments), list(f.tags)) for f in bv.functions], dict(bv.tag_types))
+
+
+def test_a_removal_cancelled_midway_changes_nothing(monkeypatch):
+    bv = cs.build_view()
+    plugin.resolve_view(bv)
+    before = _state_of(bv)
+    assert bv.user_symbols and bv.metadata
+    polls = []
+    original = adapter.remove_annotations
+
+    def cancel_after_two_polls(view, cancelled=None):
+        assert cancelled is not None and cancelled() is False  # the task passes its own Cancel button
+
+        def flag():
+            polls.append(1)
+            return len(polls) > 2
+
+        return original(view, cancelled=flag)
+
+    monkeypatch.setattr(adapter, "CANCEL_POLL", 1)
+    monkeypatch.setattr(plugin.adapter, "remove_annotations", cancel_after_two_polls)
+    task = plugin.remove_command(bv)
+    assert task.finished and "cancelled; nothing was changed" in task.text
+    assert len(polls) == 3 and bv.reverted == 1  # stopped inside the undo group, which was reverted
+    assert _state_of(bv) == before
+    assert any(level == "warn" and "cancelled" in text for level, text, _n in bn.LOG)
+    monkeypatch.undo()
+    assert plugin.remove_command(bv).text.startswith("COM GUID Resolver annotations: removed ")  # view released
+
+
+def test_remove_annotations_cancelled_before_it_starts():
+    bv = cs.build_view()
+    plugin.resolve_view(bv)
+    before = _state_of(bv)
+    summary = adapter.remove_annotations(bv, cancelled=lambda: True)
+    assert summary.cancelled and summary.symbols == 0 and _state_of(bv) == before
+
+
+def test_name_guid_refuses_to_save_past_the_database_limits(registered, tmp_path, monkeypatch):
+    path = tmp_path / "mine.json"
+    prepared = GUIDDatabase([(cs.UNKNOWN_IID, GUIDInfo("Old", "IID")),
+                             (cs.CLSID_WBEMLOCATOR, GUIDInfo("Mine", "CLSID"))], source="mine")
+    storage.save_database(prepared, path)
+    before = (path.read_bytes(), path.stat().st_mtime_ns)
+    set_paths([str(path)])
+    monkeypatch.setattr(core_database, "MAX_ENTRIES", prepared.entry_count)  # the file is full
+    bv = cs.build_view()
+    address = cs.guid_address(cs.UNKNOWN_CLSID)
+    bn.queue_response("get_choice_input", 1)
+    bn.queue_response("get_text_line_input", "SampleImplant")
+    text = plugin.name_guid_command(bv, address)
+    assert text == f"Not saved: {path} would exceed the GUID database limits; it was left unchanged."
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before and address not in bv.user_symbols
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["mine.json"]
+    monkeypatch.setattr(core_database, "MAX_DOCUMENT_BYTES", len(prepared.to_bytes(compress=False)))  # too large
+    monkeypatch.setattr(core_database, "MAX_ENTRIES", 250_000)
+    bn.queue_response("get_choice_input", 1)
+    bn.queue_response("get_text_line_input", "SampleImplant")
+    assert plugin.name_guid_command(bv, address).startswith("Not saved: ")
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    monkeypatch.undo()
+    set_paths([str(path)])
+    bn.queue_response("get_choice_input", 1)
+    bn.queue_response("get_text_line_input", "SampleImplant")
+    assert plugin.name_guid_command(bv, address).startswith(f"Saved {cs.UNKNOWN_CLSID} as CLSID_SampleImplant")
+    assert storage.load_database(path).lookup(cs.UNKNOWN_CLSID) == GUIDInfo("SampleImplant", "CLSID")
+
+
+def test_name_guid_reports_an_unwritable_file(registered, tmp_path, monkeypatch):
+    path = tmp_path / "mine.json.gz"
+    set_paths([str(path)])
+
+    def broken_replace(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(storage.os, "replace", broken_replace)
+    bn.queue_response("get_choice_input", 0)
+    bn.queue_response("get_text_line_input", "IMine")
+    text = plugin.name_guid_command(cs.build_view(), cs.guid_address(cs.UNKNOWN_IID))
+    assert text.startswith(f"Not saved: {path} could not be written (disk full)")
+    assert text.endswith("(an unfinished .tmp-*.part file may remain next to it)") and not path.exists()

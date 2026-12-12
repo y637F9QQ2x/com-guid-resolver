@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from com_guid import storage
 from com_guid.core.database import GUIDDatabase, GUIDInfo
 from com_guid.core.guid import GUID
 
@@ -89,7 +90,7 @@ def test_interface_name_and_versions():
 def test_main_writes_the_file(tmp_path, capsys):
     output = tmp_path / "registry.json.gz"
     assert tool.main([str(output), "--source", "test machine"], reader=registry()) == 0
-    db = GUIDDatabase.load(output)
+    db = storage.load_database(output)
     assert db.source == "test machine" and len(db) == 5
     assert "total: 5 GUIDs" in capsys.readouterr().out
 

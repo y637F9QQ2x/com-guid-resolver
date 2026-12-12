@@ -13,6 +13,7 @@ without being fooled by registers that are reused for other values.
 from __future__ import annotations
 
 import functools
+import html
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -47,6 +48,7 @@ __all__ = [
     "RemovalSummary",
     "RunOptions",
     "RunResult",
+    "STATE_KEY",
     "SYMBOLS_KEY",
     "ScanRegion",
     "TAG_TYPE",
@@ -86,9 +88,15 @@ __all__ = [
 
 LOGGER_NAME = "COM GUID Resolver"
 SETTINGS_GROUP = "com_guid"  # the plugin's settings group (named like the package, but a separate name)
+# Per-view state: one versioned document under STATE_KEY (see _load_state).  Earlier versions of the plugin kept
+# three plain maps under the legacy keys below; they are read as state version 0 and replaced on the next store.
+STATE_KEY = f"{SETTINGS_GROUP}.state"  # "<settings group>.state"; the package name is never hard-coded
+STATE_FORMAT = "com-guid-state"
+STATE_VERSION = 1
 SYMBOLS_KEY = "com_guid_resolver.symbols"
 VARIABLES_KEY = "com_guid_resolver.variables"
 ORIGINS_KEY = "com_guid_resolver.origins"  # what produced each annotation (see _Provenance)
+_LEGACY_KEYS = (SYMBOLS_KEY, VARIABLES_KEY, ORIGINS_KEY)
 TAG_TYPE = "COM call"
 TAG_ICON = "\U0001F50C"  # electric plug
 CHUNK_SIZE = 8 * 1024 * 1024
@@ -96,6 +104,7 @@ MAX_FUNCTIONS = 20_000
 MAX_CALL_SITES = 50_000
 MAX_MATCHES = 200_000
 MAX_CANDIDATES = 2_000
+MAX_CANDIDATE_LOOKUPS = 100_000  # reference checks of GUID-like values per run (each is up to two API calls)
 MAX_STRINGS = 500_000
 MAX_STRING_GUIDS = 5_000
 MAX_PASSES = 8  # fixed-point passes over one function (method calls on interfaces found in earlier passes)
@@ -136,15 +145,22 @@ def ui_enabled() -> bool:
         return False
 
 
+def _rich_text(text: str) -> str:
+    """``text`` for a message box, which renders simple HTML: names from the binary (``CComPtr<IUnknown>``)
+    are shown literally and line breaks are kept."""
+    return "<p>" + html.escape(str(text), quote=False).replace("\n", "<br>") + "</p>"
+
+
 def show_message(title: str, text: str, *, error: bool = False, warning: bool = False) -> None:
     icon = (bn.MessageBoxIcon.ErrorIcon if error else bn.MessageBoxIcon.WarningIcon if warning
             else bn.MessageBoxIcon.InformationIcon)
-    bn.show_message_box(title, text, bn.MessageBoxButtonSet.OKButtonSet, icon)
+    bn.show_message_box(title, _rich_text(text), bn.MessageBoxButtonSet.OKButtonSet, icon)
 
 
 def ask_yes_no(title: str, text: str) -> bool:
     """A Yes/No question; anything but an explicit Yes counts as No."""
-    answer = bn.show_message_box(title, text, bn.MessageBoxButtonSet.YesNoButtonSet, bn.MessageBoxIcon.QuestionIcon)
+    answer = bn.show_message_box(title, _rich_text(text), bn.MessageBoxButtonSet.YesNoButtonSet,
+                                 bn.MessageBoxIcon.QuestionIcon)
     return answer == bn.MessageBoxButtonResult.YesButton
 
 
@@ -238,13 +254,16 @@ def _metadata(bv, key: str) -> Dict[str, str]:
     return {str(k): str(v) for k, v in value.items()}
 
 
-def _store_metadata(bv, key: str, value: Mapping[str, str]) -> None:
+def _store_metadata(bv, key: str, value: Mapping[str, object]) -> bool:
+    """Store ``value`` under ``key``; False when the view has no metadata store or refused it."""
     store = getattr(bv, "store_metadata", None)
     if callable(store):
         try:
             store(key, dict(value))
+            return True
         except Exception as exc:
             log("debug", f"could not store {key}: {exc}")
+    return False
 
 
 def _remove_metadata(bv, key: str) -> None:
@@ -254,6 +273,64 @@ def _remove_metadata(bv, key: str) -> None:
             remove(key)
         except Exception:
             pass
+
+
+@dataclass
+class _State:
+    """What the plugin wrote in a view: ``symbols`` (address -> symbol), ``variables`` (function:variable ->
+    name) and ``origins`` (annotation -> what produced it).  A state that is not ``writable`` came from a newer
+    or unknown format: it is empty, so nothing is treated as the plugin's, and it is never stored over."""
+
+    symbols: Dict[str, str] = field(default_factory=dict)
+    variables: Dict[str, str] = field(default_factory=dict)
+    origins: Dict[str, str] = field(default_factory=dict)
+    writable: bool = True
+
+
+def _string_map(value: object) -> Dict[str, str]:
+    """The ``str -> str`` members of a stored map (anything else counts as missing)."""
+    if not isinstance(value, dict):
+        return {}
+    return {k: v for k, v in value.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _load_state(bv) -> _State:
+    """The per-view state: ``STATE_KEY`` (version 1), else the legacy keys (version 0), tolerant of corrupt data.
+
+    An unknown format, a newer version or a malformed value under ``STATE_KEY`` is reported and read as a
+    read-only empty state, so that a run neither overwrites it nor removes annotations it lists.
+    """
+    query = getattr(bv, "query_metadata", None)
+    value: object = None
+    present = False
+    if callable(query):
+        try:
+            value = query(STATE_KEY)
+            present = True
+        except Exception:  # KeyError when absent; never fail a run over bookkeeping
+            present = False
+    if not present:
+        return _State(_metadata(bv, SYMBOLS_KEY), _metadata(bv, VARIABLES_KEY), _metadata(bv, ORIGINS_KEY))
+    if isinstance(value, dict) and value.get("format") == STATE_FORMAT and type(value.get("version")) is int \
+            and value.get("version") == STATE_VERSION:
+        return _State(_string_map(value.get("symbols")), _string_map(value.get("variables")),
+                      _string_map(value.get("origins")))
+    version = value.get("version") if isinstance(value, dict) else None
+    log("warn", f"the view's {STATE_KEY} metadata (version {version!r}) is not in a format this version of the "
+                "plugin understands; it is kept unchanged, and the annotations it lists are treated as not created "
+                "by the plugin")
+    return _State(writable=False)
+
+
+def _store_state(bv, state: _State) -> None:
+    """Store ``state`` under ``STATE_KEY`` (version 1) and drop the legacy keys; nothing for a read-only state."""
+    if not state.writable:
+        return
+    document = {"format": STATE_FORMAT, "version": STATE_VERSION, "symbols": dict(state.symbols),
+                "variables": dict(state.variables), "origins": dict(state.origins)}
+    if _store_metadata(bv, STATE_KEY, document):
+        for key in _LEGACY_KEYS:
+            _remove_metadata(bv, key)
 
 
 @contextmanager
@@ -446,17 +523,28 @@ def find_candidates(bv, database: GUIDDatabase, *, alignment: int = 4, cancelled
     Only values that something in the view references are kept; this is a
     heuristic list for the report, nothing is annotated.  Overlaps are
     resolved after the reference filter, so a plausible-looking window
-    shifted against a referenced GUID cannot hide it.
+    shifted against a referenced GUID cannot hide it.  Each reference check
+    asks Binary Ninja up to twice, so cancellation is polled every 256 checks
+    and at most :data:`MAX_CANDIDATE_LOOKUPS` checks are made.
     """
     found: List[Tuple[int, GUID]] = []
     next_free = 0
+    lookups = 0
     for region in iter_regions(bv, view_ranges(bv, executable=False)):
         if _cancelled(cancelled) or len(found) >= limit:
             break
         for address, guid in iter_guids(region.data, alignment=alignment, base=region.start, overlapping=True):
             if address < next_free:
                 continue
-            if database.lookup_bytes(guid.to_bytes()) is None and _has_references(bv, address):
+            if database.lookup_bytes(guid.to_bytes()) is not None:
+                continue
+            lookups += 1
+            if lookups % 256 == 0 and _cancelled(cancelled):
+                return found
+            if lookups > MAX_CANDIDATE_LOOKUPS:
+                log("warn", f"stopped after {MAX_CANDIDATE_LOOKUPS} reference checks of GUID-like values")
+                return found
+            if _has_references(bv, address):
                 found.append((address, guid))
                 next_free = address + GUID_SIZE
                 if len(found) >= limit:
@@ -498,20 +586,45 @@ def find_string_guids(bv, database: GUIDDatabase, *, cancelled: CancelCallback =
 
 
 def find_guid_occurrences(bv, guids: Iterable[GUID], database: GUIDDatabase, *, alignment: int = 1,
-                          limit: int = 64) -> Dict[GUID, List[int]]:
-    """Where in the view the 16-byte forms of ``guids`` occur (at most ``limit`` addresses each)."""
-    wanted = [g for g in guids if not g.is_null]
-    part = database.subset(wanted)
-    for guid in wanted:
-        if guid not in part:  # not named, but still searchable
-            part.add(guid, GUIDInfo("searched", KIND_GUID))
+                          limit: int = 64, progress: ProgressCallback = None, cancelled: CancelCallback = None,
+                          chunk_size: int = CHUNK_SIZE) -> Dict[GUID, List[int]]:
+    """Where in the view the 16-byte forms of ``guids`` occur (at most ``limit`` addresses each, in address order).
+
+    Every readable segment is searched, at addresses that are multiples of
+    ``alignment``; ``database`` is not needed to find the bytes (named or not,
+    every GUID is searched).  The view is read in chunks of ``chunk_size``
+    bytes that overlap by 15 bytes (a GUID's length minus one), so every
+    occurrence lies wholly inside exactly one chunk: none is missed and none is
+    reported twice.  Each chunk is searched with ``bytes.find``, one C call over
+    at most ``chunk_size + 15`` bytes, so the scan never holds the GIL for long,
+    and cancellation is polled per chunk (a cancelled search returns what it has
+    found so far).
+    """
+    wanted = list(dict.fromkeys(g for g in guids if not g.is_null))
     found: Dict[GUID, List[int]] = {guid: [] for guid in wanted}
-    if not wanted:
+    needles = {guid.to_bytes(): guid for guid in wanted}
+    if not needles or limit <= 0:
         return found
-    for match in find_known_guids(bv, part, alignment=alignment):
-        addresses = found.setdefault(match.guid, [])
-        if len(addresses) < limit:
-            addresses.append(match.address)
+    ranges = view_ranges(bv)
+    total = sum(end - start for start, end in ranges) or 1
+    done = 0
+    for region in iter_regions(bv, ranges, chunk_size=chunk_size, overlap=GUID_SIZE - 1):
+        if not needles or _cancelled(cancelled):
+            break
+        _progress(progress, f"searching {region.start:#x} ({min(done / total, 1.0):.0%})")
+        data = region.data
+        for raw, guid in list(needles.items()):
+            addresses = found[guid]
+            position = data.find(raw)
+            while position >= 0:
+                address = region.start + position
+                if address % alignment == 0:
+                    addresses.append(address)
+                    if len(addresses) >= limit:
+                        del needles[raw]
+                        break
+                position = data.find(raw, position + 1)
+        done += len(data)
     return found
 
 
@@ -604,10 +717,13 @@ def resolver_targets(bv) -> Set[int]:
     return set(found)
 
 
-def candidate_functions(bv, addresses: Iterable[int], *, limit: int = MAX_FUNCTIONS) -> List[object]:
-    """Functions with a code reference to any of ``addresses``, by start address."""
+def candidate_functions(bv, addresses: Iterable[int], *, limit: int = MAX_FUNCTIONS,
+                        cancelled: CancelCallback = None) -> List[object]:
+    """Functions with a code reference to any of ``addresses``, by start address (fewer when cancelled)."""
     functions: Dict[int, object] = {}
     for address in addresses:
+        if _cancelled(cancelled):
+            break
         try:
             refs = list(bv.get_code_refs(address))
         except Exception:
@@ -719,18 +835,21 @@ class _Analysis:
 
     ``run`` passes over the calls until no new interface variables appear, so
     that ``CoCreateInstance -> ConnectServer -> ExecQuery -> Next`` resolves
-    along the chain.
+    along the chain.  With ``cancelled``, ``run`` polls it before every call
+    site and every :data:`CANCEL_POLL` instructions of a stack-value scan, and
+    raises :class:`_Cancelled` once it is set.
     """
 
     def __init__(self, bv, function, targets: Mapping[int, str], *, specs: Mapping[str, ApiSpec] = API_SPECS,
                  resolvers: Iterable[int] = (), follow_methods: bool = True,
-                 global_facts: Optional[Dict[int, str]] = None) -> None:
+                 global_facts: Optional[Dict[int, str]] = None, cancelled: CancelCallback = None) -> None:
         self.bv = bv
         self.function = function
         self.targets = targets
         self.specs = specs
         self.resolvers = set(resolvers)
         self.follow_methods = follow_methods
+        self.cancelled = cancelled
         self.mask = _pointer_mask(bv)
         self.pointer_size = _pointer_size(bv)
         # Interfaces held by variables, globals (_GlobalSlot) and members (_FieldSlot) in this function;
@@ -740,6 +859,9 @@ class _Analysis:
         self.pending_globals: Set[int] = set()  # globals whose interface was unknown at a method call
         self.failed: Set[int] = set()  # addresses of calls whose analysis raised
         self._defs: Dict[object, list] = {}
+        # Stack writes of each call instruction (by instr_index); None when they could not be determined.  Their
+        # inputs (targets, specs, MLIL, resolvers) do not change during one analysis.
+        self._writes: Dict[int, Optional[List[Tuple[int, int, str, object]]]] = {}
         self._params: Optional[List[object]] = None
         try:
             mlil = function.mlil
@@ -909,18 +1031,24 @@ class _Analysis:
     # -- call targets
 
     def _target_api(self, dest, at) -> Optional[str]:
-        target = _constant_of(dest)
-        api = self.targets.get(target & self.mask) if target is not None else None
-        if api is None and _is(dest, _LOAD_OPERATIONS):  # call [import slot], not folded
-            slot = _constant_of(dest.src)
-            api = self.targets.get(slot & self.mask) if slot is not None else None
-        if api is None and _is(dest, _VAR_OPERATIONS):  # call rax, rax = GetProcAddress(h, "CoCreateInstance")
-            definition = self.definition(_var_of(dest), at)
+        """The supported API that ``call dest`` calls: an import slot or thunk, ``call [slot]``, or a variable
+        that holds one (through at most :data:`MAX_DEPTH` plain copies, so a copy cycle such as
+        ``eax = ecx; ecx = eax`` in two blocks ends) or a ``GetProcAddress`` result."""
+        for _depth in range(MAX_DEPTH + 1):
+            target = _constant_of(dest)
+            api = self.targets.get(target & self.mask) if target is not None else None
+            if api is None and _is(dest, _LOAD_OPERATIONS):  # call [import slot], not folded
+                slot = _constant_of(dest.src)
+                api = self.targets.get(slot & self.mask) if slot is not None else None
+            if api is not None or not _is(dest, _VAR_OPERATIONS):
+                return api
+            definition = self.definition(_var_of(dest), at)  # call rax, rax = GetProcAddress(h, "CoCreateInstance")
             if definition is not None and _is(definition, _CALL_OPERATIONS):
-                api = self.resolved_by_name(definition)
-            elif definition is not None and _is(definition, ("MLIL_SET_VAR",)):
-                return self._target_api(definition.src, definition)
-        return api
+                return self.resolved_by_name(definition)
+            if definition is None or not _is(definition, ("MLIL_SET_VAR",)):
+                return None
+            dest, at = definition.src, definition
+        return None
 
     def resolved_by_name(self, call) -> Optional[str]:
         """The supported API whose address ``call`` (a ``GetProcAddress`` call) returns, else ``None``."""
@@ -1060,8 +1188,12 @@ class _Analysis:
             for position, instr in enumerate(self.calls):
                 if position in results and results[position][1] is not None:
                     continue
+                if _cancelled(self.cancelled):
+                    raise _Cancelled()
                 try:
                     found = self.classify(instr)
+                except _Cancelled:
+                    raise
                 except Exception as exc:  # one odd instruction must not end the analysis of the function
                     log("debug", f"skipped a call at {getattr(instr, 'address', 0):#x}: {exc}")
                     address = _int(getattr(instr, "address", None))
@@ -1175,6 +1307,23 @@ class _Analysis:
             else:
                 yield offset, 1 << 16, "clobber", None  # a callee with the variable's address may write it
 
+    def _writes_of(self, instr) -> Optional[List[Tuple[int, int, str, object]]]:
+        """:meth:`_call_writes` of the call ``instr``, computed once per instruction; ``None`` when they could not
+        be determined (the caller then treats the call as overwriting everything)."""
+        key = _int(getattr(instr, "instr_index", None))
+        if key is not None and key in self._writes:
+            return self._writes[key]
+        try:
+            writes: Optional[List[Tuple[int, int, str, object]]] = list(self._call_writes(instr))
+        except _Cancelled:
+            raise
+        except Exception as exc:  # an odd preceding call must not abort the analysis of another call
+            log("debug", f"could not tell what the call at {getattr(instr, 'address', 0):#x} writes: {exc}")
+            writes = None
+        if key is not None:
+            self._writes[key] = writes
+        return writes
+
     def _copy_function(self, dest) -> bool:
         target = _constant_of(dest)
         if target is None:
@@ -1195,9 +1344,14 @@ class _Analysis:
         start = base + arg.value
         known: List[Optional[int]] = [None] * GUID_SIZE
         producer = None
-        for instr in self._preceding(call):
+        for number, instr in enumerate(self._preceding(call)):
+            _poll(self.cancelled, number)
             if _is(instr, _CALL_OPERATIONS):
-                for offset, size, kind, extra in self._call_writes(instr):
+                writes = self._writes_of(instr)
+                if writes is None:  # unknown: the call may have overwritten anything
+                    producer, known = None, [None] * GUID_SIZE
+                    continue
+                for offset, size, kind, extra in writes:
                     if offset >= start + GUID_SIZE or offset + size <= start:
                         continue
                     if kind == "producer" and offset == start:
@@ -1241,9 +1395,11 @@ class _Analysis:
     def _slot_value(self, call, offset: int) -> Optional[object]:
         """The expression last stored to the pointer-sized stack slot at ``offset`` before ``call``."""
         value = None
-        for instr in self._preceding(call):
+        for number, instr in enumerate(self._preceding(call)):
+            _poll(self.cancelled, number)
             if _is(instr, _CALL_OPERATIONS):
-                if any(o <= offset < o + s for o, s, _k, _e in self._call_writes(instr)):
+                writes = self._writes_of(instr)
+                if writes is None or any(o <= offset < o + s for o, s, _k, _e in writes):
                     value = None
                 continue
             written = self._write_target(instr)
@@ -1300,10 +1456,13 @@ def call_sites(bv, function, targets: Mapping[int, str], *, resolvers: Iterable[
     return [found for found, _call in _Analysis(bv, function, targets, resolvers=resolvers).run()]
 
 
-def called_globals(bv, functions: Iterable[object], targets: Mapping[int, str]) -> Set[int]:
+def called_globals(bv, functions: Iterable[object], targets: Mapping[int, str], *,
+                   cancelled: CancelCallback = None) -> Set[int]:
     """Globals that ``functions`` call through (``call [g_pfn]``) and that are no known target yet."""
     found: Set[int] = set()
     for function in functions:
+        if _cancelled(cancelled):
+            break
         analysis = _Analysis(bv, function, targets)
         for instr in analysis.calls:
             dest = analysis.source(getattr(instr, "dest", None), instr)
@@ -1314,13 +1473,15 @@ def called_globals(bv, functions: Iterable[object], targets: Mapping[int, str]) 
 
 
 def dynamic_targets(bv, functions: Iterable[object], resolvers: Iterable[int],
-                    targets: Mapping[int, str]) -> Dict[int, str]:
+                    targets: Mapping[int, str], *, cancelled: CancelCallback = None) -> Dict[int, str]:
     """Globals that receive ``GetProcAddress(h, "<supported API>")`` -> that API."""
     found: Dict[int, str] = {}
     resolvers = set(resolvers)
     if not resolvers:
         return found
     for function in functions:
+        if _cancelled(cancelled):
+            break
         analysis = _Analysis(bv, function, targets, resolvers=resolvers)
         for instr in analysis.instructions:
             if not _is(instr, ("MLIL_STORE",)):
@@ -2642,8 +2803,8 @@ def resolve_calls(bv, database: GUIDDatabase, functions: Iterable[object], targe
         """Analyse (or re-analyse) one function; False once the call-site limit is reached."""
         start = getattr(function, "start", None)
         analysis = _Analysis(bv, function, targets, specs=_SpecLookup(specs), resolvers=resolvers,
-                             follow_methods=follow_methods, global_facts=global_facts)
-        found = analysis.run(resolver)
+                             follow_methods=follow_methods, global_facts=global_facts, cancelled=cancelled)
+        found = analysis.run(resolver)  # _Cancelled propagates to the callers of analyse()
         room = MAX_CALL_SITES - (detail.sites - sites_of.get(start, 0))
         truncated = len(found) > room
         found = found[:max(room, 0)]
@@ -2687,7 +2848,10 @@ def resolve_calls(bv, database: GUIDDatabase, functions: Iterable[object], targe
                 detail.functions += 1
                 level_of[start] = level
             _progress(progress, f"analysing {number}/{total} {getattr(function, 'name', '?')}")
-            if not analyse(function, new_wrappers):
+            try:
+                if not analyse(function, new_wrappers):
+                    return finish()
+            except _Cancelled:  # the caller sees the cancellation through its own callback
                 return finish()
         for _round in range(MAX_GLOBAL_ROUNDS):
             retry = [function for function, slots in list(waiting.values()) if slots & global_facts.keys()]
@@ -2695,7 +2859,10 @@ def resolve_calls(bv, database: GUIDDatabase, functions: Iterable[object], targe
                 break
             for function in retry:
                 _progress(progress, f"analysing {getattr(function, 'name', '?')} again (interfaces in globals)")
-                if not analyse(function, new_wrappers):
+                try:
+                    if not analyse(function, new_wrappers):
+                        return finish()
+                except _Cancelled:
                     return finish()
         if not new_wrappers or _cancelled(cancelled):
             break
@@ -2704,7 +2871,7 @@ def resolve_calls(bv, database: GUIDDatabase, functions: Iterable[object], targe
             detail.wrappers[start] = (function, spec)
             specs[spec.name] = spec
             targets[start] = spec.name
-            pending.extend(candidate_functions(bv, [start]))  # callers analysed before are analysed again
+            pending.extend(candidate_functions(bv, [start], cancelled=cancelled))  # callers are analysed again
     return finish()
 
 
@@ -2766,16 +2933,18 @@ def run(bv, database: GUIDDatabase, options: RunOptions, *, functions: Optional[
         targets = import_targets(bv)
         resolvers = resolver_targets(bv)
         if whole_view and resolvers:
-            targets.update(dynamic_targets(bv, candidate_functions(bv, resolvers), resolvers, targets))
+            targets.update(dynamic_targets(bv, candidate_functions(bv, resolvers, cancelled=cancelled), resolvers,
+                                           targets, cancelled=cancelled))
         elif resolvers:  # only the globals these functions call through: GetProcAddress results stored there
-            called = called_globals(bv, functions, targets)  # type: ignore[arg-type]
+            called = called_globals(bv, functions, targets, cancelled=cancelled)  # type: ignore[arg-type]
             if called:
-                found = dynamic_targets(bv, candidate_functions(bv, sorted(called)), resolvers, targets)
+                found = dynamic_targets(bv, candidate_functions(bv, sorted(called), cancelled=cancelled), resolvers,
+                                        targets, cancelled=cancelled)
                 targets.update({address: api for address, api in found.items() if address in called})
         result.targets = _target_counts(targets)
         if functions is None:
             iids = [m.address for m in result.matches if any(n.kind == KIND_IID for n in m.names)]
-            functions = candidate_functions(bv, list(targets) + iids + sorted(resolvers))
+            functions = candidate_functions(bv, list(targets) + iids + sorted(resolvers), cancelled=cancelled)
         calls, owners = resolve_calls(bv, database, functions, targets, cancelled=cancelled, progress=progress,
                                       resolvers=resolvers, follow_methods=options.follow_methods,
                                       resolve_wrappers=options.resolve_wrappers, detail=detail)
@@ -2804,9 +2973,10 @@ def run(bv, database: GUIDDatabase, options: RunOptions, *, functions: Optional[
         result.annotations = [AnnotationResult(a, "not applied (cancelled)") for a in planned]
         result.calls = [AppliedCall(call) for call in calls]
         return result
-    owned = _metadata(bv, SYMBOLS_KEY)
-    owned_vars = _metadata(bv, VARIABLES_KEY)
-    origins = _metadata(bv, ORIGINS_KEY)
+    state = _load_state(bv)
+    owned = state.symbols
+    owned_vars = state.variables
+    origins = state.origins
     examined = _Examined(bv, scan=whole_view and len(result.matches) < MAX_MATCHES, alignment=options.alignment,
                          ranges=scan_ranges, resolve_calls=options.resolve_calls,
                          follow_methods=options.follow_methods, resolve_wrappers=options.resolve_wrappers,
@@ -2841,9 +3011,7 @@ def run(bv, database: GUIDDatabase, options: RunOptions, *, functions: Optional[
             if options.type_variables:
                 _type_exports(bv, exports, types, summary)
             records = _reconcile(bv, origins, fresh, examined, owned, owned_vars, summary, cancelled)
-            _store_metadata(bv, SYMBOLS_KEY, owned)
-            _store_metadata(bv, VARIABLES_KEY, owned_vars)
-            _store_metadata(bv, ORIGINS_KEY, records)
+            _store_state(bv, _State(owned, owned_vars, records, state.writable))
     except _Cancelled:
         result.cancelled = True
         result.annotations = [AnnotationResult(a, "not applied (cancelled)") for a in planned]
@@ -2979,7 +3147,8 @@ def define_guid_at(bv, address: int, database: GUIDDatabase) -> Optional[DefineR
     else:
         annotation = GuidAnnotation(address, guid, "GUID", guid_symbol(guid, None, "GUID"), False, (), ("manual",))
     types = TypeManager(bv)
-    owned = _metadata(bv, SYMBOLS_KEY)
+    state = _load_state(bv)
+    owned = state.symbols
     typed = False
     with _undo_group(bv):
         type_name = types.guid_type_name(annotation.role)
@@ -2989,13 +3158,12 @@ def define_guid_at(bv, address: int, database: GUIDDatabase) -> Optional[DefineR
                 bv.define_user_data_var(address, guid_type)
                 typed = True
         written, kept = _name_data(bv, address, annotation.symbol, owned, {})
-        _store_metadata(bv, SYMBOLS_KEY, owned)
         if written is not None:  # a manual definition stays until its GUID is no longer at the address
-            origins = _metadata(bv, ORIGINS_KEY)
+            origins = state.origins
             entity = _symbol_entity(address)
             tokens = {t for t in origins.get(entity, "").split() if not t.startswith(_GUID_TOKEN)}
             origins[entity] = " ".join(sorted(tokens | {_MANUAL, _guid_token(guid)}))
-            _store_metadata(bv, ORIGINS_KEY, origins)
+        _store_state(bv, state)
     return DefineResult(annotation, typed, written, kept, type_name)
 
 
@@ -3049,11 +3217,14 @@ def describe_guid(database: GUIDDatabase, guid: GUID) -> str:
 
 @dataclass
 class RemovalSummary:
+    """What :func:`remove_annotations` removed; ``cancelled``: nothing (the undo group was reverted)."""
+
     symbols: int = 0
     data_variables: int = 0
     comments: int = 0
     variables: int = 0
     tags: int = 0
+    cancelled: bool = False
 
     def as_text(self) -> str:
         parts = [f"{self.symbols} symbol(s)", f"{self.data_variables} data variable(s)", f"{self.comments} "
@@ -3068,14 +3239,27 @@ def _function_comments(function) -> Dict[int, str]:
         return {}
 
 
-def remove_annotations(bv) -> RemovalSummary:
+def remove_annotations(bv, cancelled: CancelCallback = None) -> RemovalSummary:
     """Undo everything earlier runs wrote, in one undo step: the plugin's symbols and their data variables,
-    ``[com-guid]`` comment lines, the variables it typed or renamed and the ``COM call`` tags."""
+    ``[com-guid]`` comment lines, the variables it typed or renamed and the ``COM call`` tags.
+
+    ``cancelled`` is polled every :data:`CANCEL_POLL` symbols, variables, comments and functions; a cancelled
+    removal reverts the undo group and returns a summary with ``cancelled`` set (nothing was changed).
+    """
+    try:
+        return _remove_annotations(bv, cancelled)
+    except _Cancelled:
+        return RemovalSummary(cancelled=True)
+
+
+def _remove_annotations(bv, cancelled: CancelCallback) -> RemovalSummary:
     summary = RemovalSummary()
-    owned = _metadata(bv, SYMBOLS_KEY)
-    owned_vars = _metadata(bv, VARIABLES_KEY)
+    state = _load_state(bv)
+    owned = state.symbols
+    owned_vars = state.variables
     with _undo_group(bv):
-        for key, name in owned.items():
+        for number, (key, name) in enumerate(owned.items()):
+            _poll(cancelled, number)
             if not _is_hex(key):
                 continue
             address = int(key, 16)
@@ -3095,7 +3279,8 @@ def remove_annotations(bv) -> RemovalSummary:
             start, _sep, identifier = key.partition(":")
             if _is_hex(start):
                 by_function.setdefault(int(start, 16), []).append((identifier, name))
-        for start, entries in by_function.items():
+        for number, (start, entries) in enumerate(by_function.items()):
+            _poll(cancelled, number)
             try:
                 function = bv.get_function_at(start)
             except Exception:
@@ -3121,11 +3306,13 @@ def remove_annotations(bv) -> RemovalSummary:
             comments = dict(bv.address_comments)
         except Exception:
             comments = {}
-        for address, comment in comments.items():
+        for number, (address, comment) in enumerate(comments.items()):
+            _poll(cancelled, number)
             if comment and COMMENT_PREFIX in comment:
                 bv.set_comment_at(address, strip_comment(comment))
                 summary.comments += 1
-        for function in list(getattr(bv, "functions", []) or []):
+        for number, function in enumerate(list(getattr(bv, "functions", []) or [])):
+            _poll(cancelled, number)
             for address, comment in _function_comments(function).items():
                 if comment and COMMENT_PREFIX in comment:
                     function.set_comment_at(address, strip_comment(comment))
@@ -3138,9 +3325,10 @@ def remove_annotations(bv) -> RemovalSummary:
                 summary.tags += 1
         except Exception as exc:
             log("debug", f"could not remove the {TAG_TYPE} tags: {exc}")
-        _remove_metadata(bv, SYMBOLS_KEY)
-        _remove_metadata(bv, VARIABLES_KEY)
-        _remove_metadata(bv, ORIGINS_KEY)
+        if state.writable:  # a newer plugin's state is kept (it is not this version's to discard)
+            _remove_metadata(bv, STATE_KEY)
+        for key in _LEGACY_KEYS:
+            _remove_metadata(bv, key)
     return summary
 
 

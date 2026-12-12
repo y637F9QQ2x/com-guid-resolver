@@ -45,6 +45,7 @@ _PKG = _package()
 _database = importlib.import_module(f"{_PKG}.core.database")
 _guid = importlib.import_module(f"{_PKG}.core.guid")
 _errors = importlib.import_module(f"{_PKG}.core.errors")
+_storage = importlib.import_module(f"{_PKG}.storage")
 
 MAX_KEYS = 500_000
 _NOT_IDENTIFIER = re.compile(r"[^A-Za-z0-9_]+")
@@ -198,7 +199,7 @@ def main(argv: Optional[Sequence[str]] = None, *, reader: Optional[Reader] = Non
         reader = WinregReader()
     source = args.source or "HKEY_CLASSES_ROOT of the machine that ran tools/registry_db.py"
     db = export(reader, source=source, limit=args.limit, progress=print)
-    db.save(args.output)
+    _storage.save_database(db, args.output)
     print(f"wrote {args.output}")
     return 0
 

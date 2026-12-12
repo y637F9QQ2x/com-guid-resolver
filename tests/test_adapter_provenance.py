@@ -34,7 +34,7 @@ def function_named(bv, name):
 
 
 def origins(bv):
-    return dict(bv.metadata.get(adapter.ORIGINS_KEY, {}))
+    return dict(adapter._load_state(bv).origins)
 
 
 # --------------------------------------------------------------------------- the regression (issue 1)
@@ -225,7 +225,9 @@ def test_annotations_without_a_record_are_left_alone(database):
     """Metadata of an earlier version (no origins) must not lead to removals."""
     bv = cs.build_view()
     run(bv, database)
-    del bv.metadata[adapter.ORIGINS_KEY]
+    state = bv.metadata.pop(adapter.STATE_KEY)  # as an earlier version stored it: plain maps, no origins
+    bv.metadata[adapter.SYMBOLS_KEY] = state["symbols"]
+    bv.metadata[adapter.VARIABLES_KEY] = state["variables"]
     tasks = function_named(bv, "tasks")
     tasks.set_instructions(list(tasks.mlil.instructions)[1:])
     result = run(bv, database)
@@ -250,7 +252,7 @@ def test_removal_command_forgets_the_records(database):
     run(bv, database)
     assert origins(bv)
     adapter.remove_annotations(bv)
-    assert adapter.ORIGINS_KEY not in bv.metadata
+    assert adapter.ORIGINS_KEY not in bv.metadata and adapter.STATE_KEY not in bv.metadata and bv.metadata == {}
 
 
 def test_examined_covers_unknown_and_malformed_tokens():
@@ -269,3 +271,82 @@ def test_examined_covers_unknown_and_malformed_tokens():
     assert not examined.covers(f"compare@{cs.TEXT + 0x10:x}", None)  # DllGetClassObject was not examined
     off = adapter._Examined(bv, complete={cs.TEXT})
     assert not off.covers(f"api@{cs.TEXT + 0x10:x}", None) and not off.covers("scan", cs.RDATA)
+
+
+# --------------------------------------------------------------------------- versioned per-view state
+
+
+def test_legacy_metadata_is_read_and_replaced_by_the_versioned_state(database):
+    bv = cs.build_view()
+    run(bv, database)
+    state = bv.metadata.pop(adapter.STATE_KEY)
+    assert state["format"] == "com-guid-state" and state["version"] == 1
+    for key, part in ((adapter.SYMBOLS_KEY, "symbols"), (adapter.VARIABLES_KEY, "variables"),
+                      (adapter.ORIGINS_KEY, "origins")):
+        bv.metadata[key] = state[part]  # what earlier versions of the plugin stored
+    legacy = adapter._load_state(bv)
+    assert (legacy.symbols, legacy.variables, legacy.origins) == (state["symbols"], state["variables"],
+                                                                  state["origins"])
+    assert legacy.writable
+    result = run(bv, database)
+    summary = result.summary  # the legacy records are recognised as the plugin's own annotations
+    assert (summary.stale_removed, summary.guids_named, summary.guid_names_kept, summary.variables_kept) == (0, 0, 0, 0)
+    assert set(bv.metadata) == {adapter.STATE_KEY}  # the legacy keys are gone
+    stored = bv.metadata[adapter.STATE_KEY]
+    assert (stored["format"], stored["version"]) == ("com-guid-state", 1)
+    assert (stored["symbols"], stored["variables"]) == (state["symbols"], state["variables"])
+    assert set(stored["origins"]) == set(state["origins"])
+    address = cs.guid_address(cs.UNKNOWN_CLSID)
+    bv.metadata.pop(adapter.STATE_KEY)
+    bv.metadata[adapter.SYMBOLS_KEY] = state["symbols"]
+    bv.metadata[adapter.ORIGINS_KEY] = state["origins"]
+    bv.write_bytes(address, bytes(16))  # the GUID is gone: a legacy record still lets the run retire it
+    assert run(bv, database).summary.stale_removed >= 1 and address not in bv.user_symbols
+
+
+def test_a_newer_state_is_neither_overwritten_nor_used_for_removals(database):
+    bv = cs.build_view()
+    run(bv, database)
+    newer = dict(bv.metadata[adapter.STATE_KEY], version=2, future={"x": "y"})
+    bv.metadata[adapter.STATE_KEY] = newer
+    address = cs.guid_address(cs.UNKNOWN_CLSID)
+    name = bv.user_symbols[address].name
+    bv.write_bytes(address, bytes(16))  # would make the symbol stale for this version
+    result = run(bv, database)
+    assert result.summary.stale_removed == 0 and bv.user_symbols[address].name == name
+    assert bv.metadata[adapter.STATE_KEY] == newer
+    assert any(level == "warn" and "com_guid.state" in text and "version 2" in text for level, text, _n in bn.LOG)
+    adapter.define_guid_at(bv, cs.guid_address(cs.IID_IUNKNOWN), database)
+    assert bv.metadata[adapter.STATE_KEY] == newer
+    removed = adapter.remove_annotations(bv)
+    assert removed.symbols == 0 and bv.user_symbols[address].name == name
+    assert bv.metadata[adapter.STATE_KEY] == newer  # kept: it is not this version's to discard
+
+
+@pytest.mark.parametrize("value", [
+    "a string", ["a", "list"], 5, None,
+    {"format": "other", "version": 1},
+    {"format": "com-guid-state", "version": "1"},
+    {"format": "com-guid-state", "version": True},
+])
+def test_unknown_or_malformed_state_counts_as_empty_and_read_only(value):
+    bv = cs.build_view()
+    bv.metadata[adapter.STATE_KEY] = value
+    state = adapter._load_state(bv)
+    assert (state.symbols, state.variables, state.origins, state.writable) == ({}, {}, {}, False)
+    adapter._store_state(bv, state)  # a read-only state is never stored
+    assert bv.metadata[adapter.STATE_KEY] == value
+    assert any(level == "warn" and adapter.STATE_KEY in text for level, text, _n in bn.LOG)
+    adapter._store_state(bv, adapter._State({"1": "x"}))  # a writable one replaces it
+    assert bv.metadata[adapter.STATE_KEY]["symbols"] == {"1": "x"}
+
+
+def test_corrupt_members_of_a_current_state_count_as_empty():
+    bv = cs.build_view()
+    bv.metadata[adapter.STATE_KEY] = {"format": "com-guid-state", "version": 1, "symbols": "not a map",
+                                      "variables": ["a", "list"], "origins": {"s:1": 5, "s:2": "scan", "3": None}}
+    state = adapter._load_state(bv)
+    assert (state.symbols, state.variables, state.origins, state.writable) == ({}, {}, {"s:2": "scan"}, True)
+    del bv.metadata[adapter.STATE_KEY]
+    bv.metadata[adapter.SYMBOLS_KEY] = "not a dict"  # legacy corruption is tolerated as before
+    assert adapter._load_state(bv).symbols == {}

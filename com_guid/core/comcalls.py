@@ -27,11 +27,11 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Callable, Collection, Container, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
-from .database import (KIND_CLSID, KIND_GUID, KIND_IID, KIND_LIBID, GUIDDatabase, GUIDInfo, data_path,
-                       is_valid_name, is_valid_progid)
+from .database import (KIND_CLSID, KIND_GUID, KIND_IID, KIND_LIBID, GUIDDatabase, GUIDInfo,
+                       is_valid_name, is_valid_progid, read_bundled_file)
 from .errors import ParseError
 from .guid import GUID, plausible_guid_bytes
-from .jsonio import decode_json, read_file_capped
+from .jsonio import decode_json
 from .textguid import guids_in_text
 from .vtable import KNOWN_VTABLES, InterfaceCatalog, InterfaceVTable, VTableMethod
 
@@ -370,7 +370,7 @@ def _spec_from_roles(name: str, module: str, roles: dict) -> ApiSpec:
 
 
 def _bundled_apis() -> object:
-    return decode_json(read_file_capped(data_path(APIS_FILE), MAX_APIS_BYTES), max_bytes=MAX_APIS_BYTES,
+    return decode_json(read_bundled_file(APIS_FILE, MAX_APIS_BYTES), max_bytes=MAX_APIS_BYTES,
                        what="API database")
 
 

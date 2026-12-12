@@ -1,5 +1,7 @@
 """bn_adapter against the fake Binary Ninja API (tests/fake_binaryninja)."""
 
+import random
+
 import binaryninja as bn
 import pytest
 
@@ -404,8 +406,10 @@ def test_full_run_on_the_sample(database):
     assert applied[cs.TEXT + 0x10].type_source == "known" and applied[cs.TEXT + 0x10].variable == "pWbemLocator"
     assert applied[cs.TEXT + 0x30].type_source == "fallback"
     assert applied[cs.TEXT + 0x210].note == "out-pointer is not the address of a variable or global; not typed"
-    assert bv.metadata[adapter.SYMBOLS_KEY][f"{cs.guid_address(cs.CLSID_WBEMLOCATOR):x}"] == "CLSID_WbemLocator"
-    assert len(bv.metadata[adapter.VARIABLES_KEY]) == 4
+    state = adapter._load_state(bv)
+    assert state.symbols[f"{cs.guid_address(cs.CLSID_WBEMLOCATOR):x}"] == "CLSID_WbemLocator"
+    assert len(state.variables) == 4
+    assert set(bv.metadata) == {adapter.STATE_KEY} and bv.metadata[adapter.STATE_KEY]["version"] == 1
 
 
 def test_second_run_is_idempotent(database):
@@ -897,3 +901,95 @@ def test_define_guid_at_keeps_user_data_variables(database):
     adapter.define_guid_at(bv, address, database)
     assert bv.data_vars[address].type.text == "MY_STRUCT"
     assert bv.get_symbol_at(address).name == "CLSID_WbemLocator"
+
+
+# --------------------------------------------------------------------------- windowed GUID search (Search command)
+
+
+def _occurrences_reference(data, base, raw, alignment):
+    """Every address at which ``raw`` starts in ``data`` (overlapping ones too): the unwindowed scan."""
+    return [base + i for i in range(len(data) - len(raw) + 1)
+            if data[i:i + len(raw)] == raw and (base + i) % alignment == 0]
+
+
+def test_find_guid_occurrences_in_windows_matches_one_unwindowed_scan():
+    rng = random.Random(42)
+    guids = [cs.IID_IWBEMLOCATOR, cs.CLSID_WBEMLOCATOR, cs.UNKNOWN_IID]
+    for _ in range(40):
+        data = bytearray(rng.randbytes(rng.randrange(16, 1500)))
+        for _plant in range(rng.randrange(0, 12)):
+            position = rng.randrange(0, len(data) - 15)
+            data[position:position + 16] = rng.choice(guids).to_bytes()
+        bv = bn.BinaryView(bytes(data), start=0x10000 + rng.randrange(0, 4))
+        alignment = rng.choice([1, 2, 4])
+        chunk = rng.choice([16, 17, 31, 64, 100, 257])
+        windowed = adapter.find_guid_occurrences(bv, guids, None, alignment=alignment, limit=10_000, chunk_size=chunk)
+        whole = adapter.find_guid_occurrences(bv, guids, None, alignment=alignment, limit=10_000,
+                                              chunk_size=1 << 20)
+        reference = {g: _occurrences_reference(bytes(data), bv.start, g.to_bytes(), alignment) for g in guids}
+        assert windowed == whole == reference
+
+
+def test_find_guid_occurrences_across_chunk_boundaries_limit_and_cancel():
+    data = bytearray(64 * 80)
+    data[57:73] = cs.UNKNOWN_IID.to_bytes()  # unaligned, straddles the boundary of 64-byte chunks
+    for number in range(70):
+        start = 128 + 48 * number + 3
+        data[start:start + 16] = cs.IID_IWBEMLOCATOR.to_bytes()
+    bv = bn.BinaryView(bytes(data), start=0x20000)
+    progress = []
+    found = adapter.find_guid_occurrences(bv, [cs.UNKNOWN_IID, cs.IID_IWBEMLOCATOR, cs.IID_IDISPATCH], None,
+                                          chunk_size=64, progress=progress.append)
+    assert found[cs.UNKNOWN_IID] == [0x20000 + 57]  # found exactly once
+    expected = [0x20000 + 128 + 48 * number + 3 for number in range(64)]
+    assert found[cs.IID_IWBEMLOCATOR] == expected  # at most 64, the first ones in address order
+    assert found[cs.IID_IDISPATCH] == []
+    assert progress and progress[0].startswith("searching 0x20000")
+    cancelled = adapter.find_guid_occurrences(bv, [cs.UNKNOWN_IID, cs.IID_IWBEMLOCATOR], None, chunk_size=64,
+                                              cancelled=lambda: True)
+    assert cancelled == {cs.UNKNOWN_IID: [], cs.IID_IWBEMLOCATOR: []}
+    assert adapter.find_guid_occurrences(bv, [GUID.from_bytes(bytes(16))], None) == {}  # the null GUID: never
+
+
+def test_find_guid_occurrences_reads_in_bounded_chunks():
+    bv = bn.BinaryView(bytes(4096), start=0x1000)
+    bv.reads.clear()
+    adapter.find_guid_occurrences(bv, [cs.IID_IUNKNOWN], None, chunk_size=1024)
+    assert bv.reads and max(length for _address, length in bv.reads) <= 1024 + 15
+
+
+# --------------------------------------------------------------------------- reference checks of GUID-like values
+
+
+def _random_data_view():
+    data = random.Random(7).randbytes(1 << 18)  # high entropy: thousands of structurally plausible windows
+    bv = bn.BinaryView(data, start=0x100000)
+    calls = []
+    original = bv.get_code_refs
+
+    def counting(address, length=None, max_items=None):
+        calls.append(address)
+        return original(address, length, max_items)
+
+    bv.get_code_refs = counting
+    return bv, calls
+
+
+def test_candidate_reference_checks_poll_cancel_every_256():
+    bv, calls = _random_data_view()
+    polls = []
+
+    def cancelled():
+        polls.append(1)
+        return len(polls) > 1  # the poll before the first region says no, the next one says yes
+
+    assert adapter.find_candidates(bv, GUIDDatabase(), cancelled=cancelled) == []
+    assert 0 < len(calls) < 256 and len(polls) == 2
+
+
+def test_candidate_reference_checks_are_capped(monkeypatch):
+    bv, calls = _random_data_view()
+    monkeypatch.setattr(adapter, "MAX_CANDIDATE_LOOKUPS", 10)
+    assert adapter.find_candidates(bv, GUIDDatabase()) == []
+    assert len(calls) == 10
+    assert any(level == "warn" and "stopped after 10 reference checks" in text for level, text, _n in bn.LOG)

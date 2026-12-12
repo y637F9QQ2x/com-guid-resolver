@@ -1,5 +1,7 @@
 """Markdown and plain-text reports."""
 
+import re
+
 from com_guid.core.comcalls import ApiSpec, Arg, CallSite, ComCall, GuidArg, resolve_call
 from com_guid.core.database import GUIDDatabase, GUIDInfo
 from com_guid.core.guid import GUID
@@ -102,9 +104,9 @@ def test_search_and_database_reports():
     assert "First" not in text and "In this view" not in text
     assert "| {DC12A687-737F-11CF-884D-00AA004B2E24} | IID_IWbemLocator | IID |" in text
     assert "0 result(s)" in search_markdown("zzz", [], db)
-    summary = database_markdown(db, ["C:\\extra.json"], [("C:\\bad.json", "not valid JSON")], ["Interfaces: 9"])
-    assert "- GUIDs: 2" in summary and "- Names: 3" in summary and "- Extra file: C:\\\\extra.json" in summary
-    assert "- Extra file skipped: C:\\\\bad.json (not valid JSON)" in summary and "- Interfaces: 9" in summary
+    summary = database_markdown(db, ["D:\\extra.json"], [("D:\\bad.json", "not valid JSON")], ["Interfaces: 9"])
+    assert "- GUIDs: 2" in summary and "- Names: 3" in summary and "- Extra file: D:\\\\extra.json" in summary
+    assert "- Extra file skipped: D:\\\\bad.json (not valid JSON)" in summary and "- Interfaces: 9" in summary
     assert "- Property keys: 0" in summary and "- ProgIDs: 0" in summary
     assert "| CLSID | 1 |" in summary and "| LIBID | 1 |" in summary
     assert "Source: none" in database_markdown(GUIDDatabase())
@@ -201,3 +203,21 @@ def test_search_details():
     assert "| CLSID_WbemLocator | CLSID |  |" in text
     assert "## Property keys (1)" in text and "| {4590F811-1D3A-11D0-891F-00AA004B2E24} | 2 | PKEY_Title |" in text
     assert address_link(0x1A) == "[0x1a](binaryninja://?expr=0x1a)"
+
+
+def test_text_from_the_binary_is_inert_markdown():
+    """String contents and symbol names come from the binary: no live links, no inline HTML, no lost text."""
+    planted = "[Update](https://x.example) <a href=x> & {4590F811-1D3A-11D0-891F-00AA004B2E24}"
+    strings = [StringGuid(0x7000, CLSID, (GUIDInfo("WbemLocator", "CLSID"),), planted, "commented")]
+    calls = [AppliedCall(sample_call(function="CComPtr<IUnknown>::CoCreateInstance"))]
+    text = results_markdown("t", strings=strings, calls=calls, notes=["see [this](https://x.example)"])
+    assert r"\[Update\]" in text and "&lt;a href=x&gt;" in text and "&amp; {4590F811" in text
+    assert "CComPtr&lt;IUnknown&gt;::CoCreateInstance" in text and r"see \[this\]" in text
+    assert "<a" not in text and "<IUnknown>" not in text
+    assert re.search(r"(?<!\\)\]\(https://x", text) is None  # no live link: every "](" is escaped
+    assert "[0x7000](binaryninja://?expr=0x7000)" in text  # the plugin's own links still work
+    plain = results_plaintext("t", strings=strings, calls=calls)
+    assert "CComPtr<IUnknown>::CoCreateInstance" in plain and "[Update](https://x.example)" in plain  # unchanged
+    db = database()
+    search = search_markdown("<b>[x](y)", [], db)
+    assert r"# GUID database search: &lt;b&gt;\[x\](y)" in search and "<b>" not in search

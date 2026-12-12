@@ -1,4 +1,5 @@
-"""Capped gzip/JSON decoding, deterministic encoding and atomic file writes."""
+"""Capped gzip/JSON decoding and deterministic encoding (file reads and writes live in the plugin's storage
+module)."""
 
 import gzip
 import json
@@ -9,8 +10,7 @@ import pytest
 
 from com_guid.core import jsonio
 from com_guid.core.errors import ParseError
-from com_guid.core.jsonio import (MAX_GZIP_MEMBERS, MAX_INT_DIGITS, decode_json, decompress_capped, encode_json,
-                                  read_file_capped, write_file_atomic)
+from com_guid.core.jsonio import MAX_GZIP_MEMBERS, MAX_INT_DIGITS, decode_json, decompress_capped, encode_json
 
 DOC = {"format": "x", "entries": [["a", "b", "c"]], "n": 3}
 
@@ -139,49 +139,37 @@ def test_encode_is_deterministic_compact_and_ascii():
 # --------------------------------------------------------------------------- files
 
 
-def test_read_file_capped(tmp_path):
-    path = tmp_path / "f.bin"
-    path.write_bytes(b"x" * 10)
-    assert read_file_capped(path, 10) == b"x" * 10
-    with pytest.raises(ParseError, match="larger than 9"):
-        read_file_capped(path, 9)
-    with pytest.raises(OSError):
-        read_file_capped(tmp_path / "missing.bin", 10)
+def test_the_core_does_not_write_files():
+    assert not hasattr(jsonio, "write_file_atomic") and "write_file_atomic" not in jsonio.__all__
+    assert not hasattr(jsonio, "read_file_capped")  # reading user files is the storage module's job too
 
 
-def test_write_file_atomic_creates_and_replaces(tmp_path):
-    path = tmp_path / "out.json"
-    write_file_atomic(path, b"one")
-    write_file_atomic(str(path), b"two")
-    assert path.read_bytes() == b"two"
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["out.json"]
+# --------------------------------------------------------------------------- the JSON value cap
 
 
-def test_write_file_atomic_cleans_up_on_failure(tmp_path, monkeypatch):
-    path = tmp_path / "out.json"
-    path.write_bytes(b"old")
+def test_value_cap_rejects_a_small_file_with_millions_of_values_before_decoding(monkeypatch):
+    count = 200_000
+    blob = gzip.compress(b"[" + b"{}," * count + b"{}]", mtime=0)
+    assert len(blob) < 5_000  # a tiny file ...
 
-    def broken_replace(src, dst):
-        raise OSError("disk full")
+    def never(*args, **kwargs):
+        raise AssertionError("json.loads must not run")
 
-    monkeypatch.setattr(jsonio.os, "replace", broken_replace)
-    with pytest.raises(OSError, match="disk full"):
-        write_file_atomic(path, b"new")
-    assert path.read_bytes() == b"old"
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["out.json"]
+    monkeypatch.setattr(jsonio.json, "loads", never)
+    with pytest.raises(ParseError, match="holds more JSON values than its size limits allow"):
+        decode_json(blob, max_bytes=10_000_000, what="doc", max_values=count)  # ... with 2 * count + 2 values
 
 
-def test_write_file_atomic_ignores_cleanup_errors(tmp_path, monkeypatch):
-    def broken_replace(src, dst):
-        raise OSError("disk full")
-
-    def broken_unlink(path):
-        raise OSError("busy")
-
-    monkeypatch.setattr(jsonio.os, "replace", broken_replace)
-    monkeypatch.setattr(jsonio.os, "unlink", broken_unlink)
-    with pytest.raises(OSError, match="disk full"):
-        write_file_atomic(tmp_path / "x.json", b"data")
+def test_value_cap_counts_commas_and_brackets():
+    text = b'{"a": [1, 2, {"b": "c"}]}'  # 2 '{', 1 '[' and 2 ','
+    assert text.count(b"{") + text.count(b"[") + text.count(b",") == 5
+    assert decode_json(text, max_bytes=100, max_values=5) == {"a": [1, 2, {"b": "c"}]}
+    assert decode_json(gzip.compress(text), max_bytes=100, max_values=5) == {"a": [1, 2, {"b": "c"}]}
+    with pytest.raises(ParseError, match="more JSON values"):
+        decode_json(text, max_bytes=100, max_values=4)
+    with pytest.raises(ParseError, match="more JSON values"):
+        decode_json(gzip.compress(text), max_bytes=100, max_values=4)  # counted after inflation
+    assert decode_json(b"[[[[]]]]", max_bytes=100, max_values=None) == [[[[]]]]
 
 
 def test_zlib_streams_are_not_mistaken_for_gzip():

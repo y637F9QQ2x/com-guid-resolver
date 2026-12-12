@@ -9,6 +9,12 @@ did; ``_reset_all()`` clears all shared state between tests.
 the declarations the plugin generates: every type name must be a built-in, a
 type of the view, its platform or type libraries, or declared earlier in the
 same text, as Binary Ninja's own parser requires.
+
+The names, signatures and enum values mirror the public Binary Ninja Python
+API (Vector 35 Inc.; its API repository is MIT-licensed), because the plugin
+must call that API exactly; the enum values are those of the API's
+``enums.py`` and are checked against it by the conformance test.  Everything
+else in this stand-in is written for these tests.
 """
 
 from __future__ import annotations
@@ -20,7 +26,7 @@ import re
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-# --------------------------------------------------------------------------- enums (values copied from enums.py)
+# --------------------------------------------------------------------------- enums (public API values, see above)
 
 
 class SegmentFlag(enum.IntFlag):
@@ -785,9 +791,13 @@ class Section:
         return self.end - self.start
 
 
+_SESSION_IDS = iter(range(1, 1 << 62))
+
+
 class FileMetadata:
     def __init__(self, filename: str = "") -> None:
         self.filename = filename
+        self.session_id = next(_SESSION_IDS)  # unique per open file, as in Binary Ninja
 
 
 class RegisterValue:

@@ -1,5 +1,6 @@
 """COM call model: argument roles (checked against win32metadata), name normalisation and resolution."""
 
+import gzip
 import json
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from com_guid.core.errors import ParseError
 from com_guid.core.guid import GUID, NULL_GUID
 from com_guid.core.vtable import KNOWN_VTABLES
 
-SNAPSHOT = json.loads((Path(__file__).parent / "data" / "win32metadata_apis.json").read_text(encoding="utf-8"))
+SNAPSHOT = json.loads(gzip.decompress((Path(__file__).parent / "data" / "win32metadata_apis.json.gz").read_bytes()))
 
 CLSID_LOCATOR = GUID.from_string("{4590F811-1D3A-11D0-891F-00AA004B2E24}")
 IID_LOCATOR = GUID.from_string("{DC12A687-737F-11CF-884D-00AA004B2E24}")

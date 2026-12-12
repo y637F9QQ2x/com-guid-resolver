@@ -71,9 +71,9 @@ def test_preview_of_an_outdated_plugin_name_and_of_a_user_name(database):
     services = cs.guid_address(cs.IID_IWBEMSERVICES)
     # The plugin's own name from an older database version, and a name the user gave.
     bv.define_user_symbol(bn.Symbol(bn.SymbolType.DataSymbol, locator, "CLSID_OldName"))
-    owned = dict(bv.metadata[adapter.SYMBOLS_KEY])
-    owned[f"{locator:x}"] = "CLSID_OldName"
-    bv.store_metadata(adapter.SYMBOLS_KEY, owned)
+    state = adapter._load_state(bv)
+    state.symbols[f"{locator:x}"] = "CLSID_OldName"
+    adapter._store_state(bv, state)
     bv.define_user_symbol(bn.Symbol(bn.SymbolType.DataSymbol, services, "my_services_iid"))
     found = outcomes(preview(bv, database))
     assert found[locator] == "would be renamed from CLSID_OldName to CLSID_WbemLocator"

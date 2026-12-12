@@ -806,3 +806,129 @@ def test_every_bundled_interface_renders_and_parses(windows):
             failures.append((name, f"missing {missing[:3]}"))
         bv.parse_calls.clear()
     assert failures == [] and len(KNOWN_VTABLES) > 7800
+
+
+# --------------------------------------------------------------------------- bounded data flow and cancellation
+
+
+def _clsid_stores(f, a, base=-0x48):
+    """Immediate stores that build CLSID_WbemLocator in four stack variables starting at ``base``."""
+    d1, d2, d3, d4 = (f.add_var(f"var_{-(base + o):x}", stack=base + o) for o in (0, 4, 6, 8))
+    data4 = int.from_bytes(cs.CLSID_WBEMLOCATOR.data4, "little")
+    return d1, [cs.set_var(a, d1, cs.const(cs.CLSID_WBEMLOCATOR.data1), 4),
+                cs.set_var(a + 4, d2, cs.const(cs.CLSID_WBEMLOCATOR.data2), 2),
+                cs.set_var(a + 8, d3, cs.const(cs.CLSID_WBEMLOCATOR.data3), 2),
+                cs.set_var(a + 12, d4, cs.const(data4), 8)]
+
+
+def copy_cycle_sample():
+    """``eax = ecx`` and ``ecx = eax`` in two blocks (each the only definition), ``call eax``, then
+    ``CoCreateInstance(&stack_clsid, ...)`` whose CLSID is stored right before the odd call."""
+    sample = Sample(guids=(cs.IID_IWBEMLOCATOR,), imports=("CoCreateInstance",))
+    function = sample.bv.add_function(TEXT, TEXT + 0x100, name="cycle")
+    eax, ecx = function.add_var("eax"), function.add_var("ecx")
+    out = function.add_var("var_18", stack=-0x18)
+    a = function.start
+    clsid, stores = _clsid_stores(function, a + 8)
+    cyclic = cs.call(a + 0x20, cs.var(eax), [])
+    create = cs.call(a + 0x30, imp(sample, "CoCreateInstance"),
+                     [cs.address_of(clsid), cs.const(0), cs.const(1), g(sample, cs.IID_IWBEMLOCATOR),
+                      cs.address_of(out)])
+    instructions = [cs.set_var(a, eax, cs.var(ecx)), cs.set_var(a + 4, ecx, cs.var(eax))] + stores + [cyclic, create]
+    function.set_instructions(instructions, blocks=[(0, 1, None), (1, 2, 0), (2, len(instructions), 1)])
+    sample.bv.add_code_ref(sample.iat["CoCreateInstance"], function, create.address)
+    return sample, function, cyclic, create
+
+
+def test_a_register_copy_cycle_ends_and_does_not_hide_a_later_call(database):
+    sample, function, cyclic, create = copy_cycle_sample()
+    analysis = adapter._Analysis(sample.bv, function, adapter.import_targets(sample.bv))
+    assert analysis._target_api(cyclic.dest, cyclic) is None  # no RecursionError
+    sites = [found.site for found, _call in analysis.run()]
+    assert [site.address for site in sites] == [create.address] and analysis.failed == set()
+    assert sites[0].args[0].guid == cs.CLSID_WBEMLOCATOR
+    result = run(sample.bv, database)
+    call = result.calls[0].call
+    assert call.clsid.guid == cs.CLSID_WBEMLOCATOR and call.clsid.info.symbol == "CLSID_WbemLocator"
+    assert call.iid.info.symbol == "IID_IWbemLocator"
+    assert var_types(function)["pWbemLocator"] == "IWbemLocator*"
+
+
+def test_a_preceding_call_whose_writes_cannot_be_read_counts_as_a_clobber(database, monkeypatch):
+    sample, function, _cyclic, create = copy_cycle_sample()
+
+    def broken(self, instr):
+        raise RuntimeError("an odd call")
+
+    monkeypatch.setattr(adapter._Analysis, "_call_writes", broken)
+    analysis = adapter._Analysis(sample.bv, function, adapter.import_targets(sample.bv))
+    sites = [found.site for found, _call in analysis.run()]
+    assert [site.address for site in sites] == [create.address] and analysis.failed == set()
+    assert sites[0].args[0].kind == "address_of" and sites[0].args[0].guid is None  # the stores may be overwritten
+
+
+def many_stack_guid_calls(count):
+    """One function with ``count`` calls of ``CoCreateInstance(&stack_clsid, ...)``, each CLSID built by stores."""
+    sample = Sample(guids=(cs.IID_IWBEMLOCATOR,), imports=("CoCreateInstance",))
+
+    def build(f):
+        out = f.add_var("var_18", stack=-0x18)
+        code, refs = [], []
+        for number in range(count):
+            a = f.start + 0x20 * number
+            clsid, stores = _clsid_stores(f, a, base=-0x100 - 0x10 * number)
+            code += stores + [cs.call(a + 0x10, imp(sample, "CoCreateInstance"),
+                                      [cs.address_of(clsid), cs.const(0), cs.const(1), g(sample, cs.IID_IWBEMLOCATOR),
+                                       cs.address_of(out)])]
+            refs.append((sample.iat["CoCreateInstance"], a + 0x10))
+        return code, refs
+
+    function = sample.function("many", build, size=0x20 * count + 0x20)
+    return sample, function
+
+
+def test_cancel_is_polled_inside_the_analysis_of_one_function(database, monkeypatch):
+    sample, function = many_stack_guid_calls(200)
+    state = {"classified": 0, "polls": 0}
+    original = adapter._Analysis.classify
+
+    def counting(self, instr):
+        state["classified"] += 1
+        return original(self, instr)
+
+    def cancelled():
+        if state["classified"]:  # count only the polls made while the function is being analysed
+            state["polls"] += 1
+        return state["polls"] > 5
+
+    monkeypatch.setattr(adapter._Analysis, "classify", counting)
+    result = adapter.run(sample.bv, database, adapter.RunOptions(), cancelled=cancelled)
+    assert result.cancelled and 0 < state["classified"] < 20  # far fewer than the 200 call sites
+    assert sample.bv.mutations == [] and sample.bv.user_symbols == {} and sample.bv.metadata == {}
+    assert function.comments == {} and function.user_vars == {}
+
+
+def test_the_pre_phases_stop_when_cancelled():
+    sample, function = many_stack_guid_calls(3)
+    targets = adapter.import_targets(sample.bv)
+    assert adapter.candidate_functions(sample.bv, list(targets), cancelled=lambda: True) == []
+    assert adapter.candidate_functions(sample.bv, list(targets)) == [function]
+    assert adapter.called_globals(sample.bv, [function], targets, cancelled=lambda: True) == set()
+    assert adapter.dynamic_targets(sample.bv, [function], {IDATA}, targets, cancelled=lambda: True) == {}
+
+
+def test_the_writes_of_a_call_are_computed_once_per_analysis(database, monkeypatch):
+    sample, function = many_stack_guid_calls(6)
+    seen = []
+    original = adapter._Analysis._call_writes
+
+    def counting(self, instr):
+        seen.append(instr.instr_index)
+        return original(self, instr)
+
+    monkeypatch.setattr(adapter._Analysis, "_call_writes", counting)
+    calls, _owners = adapter.resolve_calls(sample.bv, database, [function], adapter.import_targets(sample.bv))
+    assert len(calls) == 6 and all(call.clsid.guid == cs.CLSID_WBEMLOCATOR for call in calls)
+    call_indexes = [instr.instr_index for instr in function.mlil.instructions
+                    if instr.operation == bn.MediumLevelILOperation.MLIL_CALL]
+    assert sorted(seen) == call_indexes[:-1]  # each preceding call once, although later sites scanned it again

@@ -17,6 +17,11 @@ adds curated GUIDs and ProgIDs that win32metadata does not have; see
 names; the first one is its primary name.  ``propertykeys`` (optional) names
 ``PROPERTYKEY`` values (format ID and property ID); ``progids`` (optional)
 maps ProgIDs to CLSIDs.  Files may be gzip-compressed.
+
+The core reads no file a caller names: :func:`read_bundled_file` reads only
+the files shipped in the package's ``data`` directory.  User database files
+are read and written by the plugin's ``storage`` module, which hands the bytes
+to :meth:`GUIDDatabase.from_bytes`.
 """
 
 from __future__ import annotations
@@ -29,7 +34,7 @@ from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Un
 
 from .errors import ParseError
 from .guid import GUID, GUID_SIZE, MAX_SCAN_RESULTS, check_alignment
-from .jsonio import decode_json, encode_json, read_file_capped, write_file_atomic
+from .jsonio import decode_json, encode_json
 from .reader import ByteReader
 
 __all__ = [
@@ -58,6 +63,7 @@ __all__ = [
     "load_bundled",
     "merged_database",
     "parse_symbol",
+    "read_bundled_file",
     "split_symbol",
     "supplement_path",
 ]
@@ -83,6 +89,10 @@ MAX_PROGID_LENGTH = 128
 MAX_PROPERTY_ID = 0xFFFFFFFF
 #: A ``PROPERTYKEY``: the format ID GUID followed by the 32-bit property ID.
 PROPERTY_KEY_SIZE = GUID_SIZE + 4
+# JSON values (",", "[" and "{" bytes) a valid document can hold: 4 per entry, 4 per property key and 3 per
+# ProgID, plus the top-level object, its lists and the commas a source text may contain (see from_bytes).
+_JSON_VALUES_PER_ENTRY = 4 + 4 + 3
+_JSON_VALUES_SLACK = 1024
 _DOCUMENT_KEYS = frozenset({"format", "version", "source", "entries", "propertykeys", "progids"})
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _PROGID_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]*")
@@ -487,13 +497,8 @@ class GUIDDatabase:
         return document
 
     def to_bytes(self, *, compress: bool = True) -> bytes:
+        """The file image of the database (the plugin's ``storage`` module writes it to disk)."""
         return encode_json(self.to_document(), compress=compress)
-
-    def save(self, path: "os.PathLike[str] | str", *, compress: Optional[bool] = None) -> None:
-        """Write the database; compressed when ``compress`` is true or, by default, for ``.gz`` paths."""
-        if compress is None:
-            compress = os.fspath(path).lower().endswith(".gz")
-        write_file_atomic(path, self.to_bytes(compress=compress))
 
     @classmethod
     def from_document(cls, document: object, *, max_entries: int = MAX_ENTRIES) -> "GUIDDatabase":
@@ -561,20 +566,44 @@ class GUIDDatabase:
     @classmethod
     def from_bytes(cls, blob: object, *, max_bytes: int = MAX_DOCUMENT_BYTES,
                    max_entries: int = MAX_ENTRIES) -> "GUIDDatabase":
-        """Decode a (possibly gzip-compressed) database file image."""
-        return cls.from_document(decode_json(blob, max_bytes=max_bytes, what="GUID database"),
-                                 max_entries=max_entries)
+        """Decode a (possibly gzip-compressed) database file image.
 
-    @classmethod
-    def load(cls, path: "os.PathLike[str] | str", *, max_bytes: int = MAX_DOCUMENT_BYTES,
-             max_entries: int = MAX_ENTRIES) -> "GUIDDatabase":
-        """Read a database file (``OSError`` for I/O problems, :class:`ParseError` for bad content)."""
-        return cls.from_bytes(read_file_capped(path, max_bytes), max_bytes=max_bytes, max_entries=max_entries)
+        Before decoding, the number of JSON values is capped by what a valid
+        document with at most ``max_entries`` entries, property keys and
+        ProgIDs can hold, so a small file cannot make the decoder build
+        millions of objects: an entry or a property key adds four ``,``/``[``
+        bytes (its ``[``, two inner commas, one separator), a ProgID three, and
+        the top-level object with its lists and a source text of at most
+        :data:`MAX_SOURCE_LENGTH` characters fewer than 1024.
+        """
+        _check_count(max_entries, "max_entries")
+        max_values = _JSON_VALUES_PER_ENTRY * max_entries + _JSON_VALUES_SLACK
+        return cls.from_document(decode_json(blob, max_bytes=max_bytes, what="GUID database", max_values=max_values),
+                                 max_entries=max_entries)
 
 
 def data_path(name: str) -> str:
     """Absolute path of a file in the package's ``data`` directory."""
     return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", name)
+
+
+def read_bundled_file(name: str, limit: int) -> bytes:
+    """The contents of ``data/<name>``, a read-only file shipped with the plugin.
+
+    This is the core's only file access: it reads the package's own data files
+    (``guids.json.gz``, ``supplement.json``, ``interfaces.json.gz``,
+    ``apis.json.gz``), never a path that a caller or a user supplies, and it
+    writes nothing.  :class:`ParseError` when the file is larger than
+    ``limit`` bytes; ``OSError`` (a damaged installation) is passed through.
+    """
+    if not (isinstance(name, str) and name and name not in (".", "..") and "/" not in name and "\\" not in name
+            and os.path.basename(name) == name):
+        raise ValueError(f"not the name of a bundled data file: {name!r}")
+    with open(data_path(name), "rb") as handle:
+        blob = handle.read(limit + 1)
+    if len(blob) > limit:
+        raise ParseError(f"the bundled {name} is larger than {limit} bytes")
+    return blob
 
 
 def bundled_path() -> str:
@@ -590,8 +619,8 @@ def supplement_path() -> str:
 @functools.lru_cache(maxsize=1)
 def _bundled() -> GUIDDatabase:
     """The bundled database plus the curated supplement, whose names win (parsed once; never handed out)."""
-    db = GUIDDatabase.load(bundled_path())
-    supplement = GUIDDatabase.load(supplement_path())
+    db = GUIDDatabase.from_bytes(read_bundled_file(BUNDLED_FILE, MAX_DOCUMENT_BYTES))
+    supplement = GUIDDatabase.from_bytes(read_bundled_file(SUPPLEMENT_FILE, MAX_DOCUMENT_BYTES))
     db.merge(supplement, prefer_other=True)
     db.source = f"{db.source}; {supplement.source}"
     return db

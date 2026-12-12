@@ -73,6 +73,7 @@ CLASS_ATTRIBUTES = {
     ("binaryview.py", "BinaryView"): ["start", "end", "length", "arch", "platform", "file", "segments",
                                       "address_comments", "functions", "type_libraries"],
     ("binaryview.py", "StringReference"): ["value", "start", "length", "type"],
+    ("filemetadata.py", "FileMetadata"): ["filename", "session_id"],
     ("binaryview.py", "Segment"): ["start", "end", "length", "executable", "readable", "writable"],
     ("binaryview.py", "DataVariable"): ["address", "type", "auto_discovered"],
     ("binaryview.py", "Tag"): ["type", "data"],

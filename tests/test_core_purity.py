@@ -16,12 +16,15 @@ ENTRY = ROOT / "__init__.py"
 TOOLS = sorted((ROOT / "tools").glob("*.py"))
 TESTS = sorted((ROOT / "tests").rglob("*.py"))
 LOCAL_NAMES = {PACKAGE.name} | {p.stem for p in SOURCES} | {"core"}
+# No "tempfile": the core does not write files (the plugin's storage module does).  "threading" only for the lock
+# of the lazily loaded interface catalog.
 CORE_STDLIB = {"__future__", "collections", "contextlib", "dataclasses", "functools", "gzip", "io", "itertools", "json",
-               "math", "os", "re", "string", "struct", "tempfile", "types", "typing", "uuid", "zlib"}
+               "math", "os", "re", "string", "struct", "threading", "types", "typing", "uuid", "zlib"}
 FORBIDDEN_MODULES = {"subprocess", "socket", "urllib", "http", "ftplib", "smtplib", "telnetlib", "ctypes", "pickle",
                      "marshal", "shelve", "requests", "multiprocessing", "webbrowser", "tomllib", "asyncio", "ssl"}
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
-FORBIDDEN_ATTRIBUTE_CALLS = {("os", "system"), ("os", "popen"), ("os", "startfile")}
+FORBIDDEN_ATTRIBUTE_CALLS = {("os", "system"), ("os", "popen"), ("os", "startfile"), ("os", "remove"), ("os", "unlink"),
+                             ("os", "fork"), ("os", "rmdir"), ("os", "removedirs"), ("shutil", "rmtree")}
 FORBIDDEN_TYPING = {"Self", "override", "TypeAliasType", "ReadOnly", "TypeIs", "LiteralString", "Never", "Unpack"}
 POST_310_NODES = {"TryStar", "TypeAlias", "TypeVar", "ParamSpec", "TypeVarTuple"}
 
@@ -112,7 +115,7 @@ def test_no_dangerous_code(path):
             if isinstance(func, ast.Name):
                 assert func.id not in FORBIDDEN_CALLS, f"{path.name} calls {func.id}"
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                assert (func.value.id, func.attr) not in FORBIDDEN_ATTRIBUTE_CALLS
+                assert (func.value.id, func.attr) not in FORBIDDEN_ATTRIBUTE_CALLS, f"{path.name} calls {func.attr}"
                 assert not (func.value.id == "os" and func.attr.startswith(("exec", "spawn")))
                 assert not (func.value.id == "pickle")
         if isinstance(node, ast.ImportFrom) and node.module == "typing":
@@ -178,3 +181,47 @@ def test_python_version_floor_is_documented():
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert "testpaths" in pyproject
     assert sys.version_info >= (3, 10)
+
+
+FILE_WRITING_CALLS = {("os", "replace"), ("os", "rename"), ("os", "fdopen"), ("os", "fsync"), ("os", "makedirs"),
+                      ("os", "mkdir")}
+
+
+FILE_OPENING_ATTRIBUTES = {"open", "read_bytes", "read_text", "write_bytes", "write_text", "listdir", "scandir", "walk",
+                           "iterdir", "glob", "rglob"}
+
+
+def test_core_reads_only_its_bundled_data_files():
+    """The core opens exactly one kind of file: ``data/<name>`` of its own package (database.read_bundled_file).
+
+    User database files are read and written by the plugin's storage module, outside the core."""
+    opened = []
+    for path in CORE:
+        tree = parse(path)
+        functions = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        inside = {id(node): func.name for func in functions for node in ast.walk(func)}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "open":
+                opened.append((path.name, inside.get(id(node)), ast.unparse(node.args[0]) if node.args else None))
+            if isinstance(func, ast.Attribute) and func.attr in FILE_OPENING_ATTRIBUTES:
+                opened.append((path.name, inside.get(id(node)), ast.unparse(func)))
+    assert opened == [("database.py", "read_bundled_file", "data_path(name)")]
+
+
+@pytest.mark.parametrize("path", CORE, ids=_rel)
+def test_core_writes_no_files(path):
+    """The core reads its bundled data but never writes, renames or creates files."""
+    for node in ast.walk(parse(path)):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            assert (func.value.id, func.attr) not in FILE_WRITING_CALLS, f"{path.name} calls os.{func.attr}"
+        if isinstance(func, ast.Name) and func.id == "open":
+            mode = node.args[1] if len(node.args) > 1 else next(
+                (k.value for k in node.keywords if k.arg == "mode"), None)
+            assert isinstance(mode, ast.Constant) and set(str(mode.value)) <= set("rb"), f"{path.name} writes a file"
+

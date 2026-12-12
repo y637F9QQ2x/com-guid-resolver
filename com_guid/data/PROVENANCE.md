@@ -32,6 +32,15 @@ parameter names and C type spellings taken from the metadata, nothing else.
   with the Windows SDK license terms (`sdk_license.txt`). The bundled data
   was not taken from the NuGet package but from the MIT/Apache-2.0 copy in
   the windows-bindgen crate.
+- The license statement of the crate's `default/readme.md`, the crate's
+  `MIT OR Apache-2.0` license on crates.io and the crate checksum above were
+  checked again on 2026-12-12.
+- The win32metadata repository's own LICENSE adds that the repository "does
+  not change the licenses of the original SDK headers used to generate the
+  metadata". The bundled files contain no header text, comments or code:
+  only identifiers and values (GUIDs, names, parameter names, type spellings
+  and layouts) read from the `.winmd` file that Microsoft licenses under MIT
+  or Apache-2.0 as quoted above.
 
 ## How they were produced
 
@@ -44,7 +53,7 @@ other files were regenerated too and came out identical):
 python tools/gen_guid_db.py Windows.Win32.winmd com_guid/data/guids.json.gz \
     --source "win32metadata 63.0.31: Windows.Win32.winmd from the windows-bindgen 0.66.0 crate (MIT OR Apache-2.0, Copyright (c) Microsoft Corporation)" \
     --interfaces com_guid/data/interfaces.json.gz --apis-db com_guid/data/apis.json.gz \
-    --vtables tests/data/win32metadata_vtables.json --apis tests/data/win32metadata_apis.json
+    --vtables tests/data/win32metadata_vtables.json --apis tests/data/win32metadata_apis.json.gz
 ```
 
 The tool reads the ECMA-335 metadata tables itself (no .NET runtime).
@@ -138,7 +147,7 @@ The 30 hand-written specs in `core/comcalls.py` replace 24 of them and add 6
 that the metadata cannot express (`CLSIDFromString`, `CLSIDFromProgID(Ex)`
 and `IIDFromString`, which take or produce GUID text, `DllGetClassObject`,
 which COM servers export, and `IUnknown::QueryInterface`). The test snapshot
-`tests/data/win32metadata_apis.json` records each function's parameter names
+`tests/data/win32metadata_apis.json.gz` records each function's parameter names
 and sizes and the size of its return value.
 
 ## `supplement.json`
@@ -162,6 +171,9 @@ ProgID. The Office application CLSIDs (`Excel.Application`
 `{91493441-5A91-11CF-8700-00AA0060263B}`) are those of the Office object
 model documentation; Office was not installed on that machine. Its names win
 over win32metadata's when a GUID is in both.
+
+The file was compiled for this project as described above and is distributed
+with the plugin under the plugin's MIT license.
 
 ## Checksums of the shipped files
 
@@ -189,3 +201,8 @@ compare the decompressed documents when reproducing the files.
 
 Extra databases configured in the plugin settings use the same format (plain
 or gzip-compressed); `propertykeys` and `progids` are optional.
+
+## Test fixtures
+
+The two snapshots in `tests/data/` were generated from the same
+`Windows.Win32.winmd` by the command above; see `tests/data/PROVENANCE.md`.

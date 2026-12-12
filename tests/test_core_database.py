@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from com_guid.core.database import (FORMAT_NAME, FORMAT_VERSION, KINDS, MAX_NAME_LENGTH, GUIDDatabase, GUIDInfo,
-                                    supplement_path,
-                                    GuidMatch, bundled_path, is_valid_name, load_bundled, merged_database,
-                                    split_symbol)
+from com_guid.core.database import (BUNDLED_FILE, FORMAT_NAME, FORMAT_VERSION, KINDS, MAX_DOCUMENT_BYTES,
+                                    MAX_NAME_LENGTH, SUPPLEMENT_FILE, GUIDDatabase, GUIDInfo, GuidMatch, bundled_path,
+                                    is_valid_name, load_bundled, merged_database, read_bundled_file, split_symbol,
+                                    supplement_path)
 from com_guid.core.errors import ParseError
 from com_guid.core.guid import GUID, NULL_GUID
 
@@ -27,6 +27,11 @@ LOCATOR_IID = GUID.from_string("{DC12A687-737F-11CF-884D-00AA004B2E24}")
 @pytest.fixture(scope="module")
 def bundled():
     return load_bundled()
+
+
+def _shipped(name):
+    """One shipped data file on its own (``guids.json.gz`` is the generated part, without the supplement)."""
+    return GUIDDatabase.from_bytes(read_bundled_file(name, MAX_DOCUMENT_BYTES))
 
 
 def small_db():
@@ -224,7 +229,7 @@ def test_guid_match_names_default():
 # --------------------------------------------------------------------------- serialisation
 
 
-def test_document_round_trip_preserves_name_order(tmp_path):
+def test_document_round_trip_preserves_name_order():
     db = small_db()
     document = db.to_document()
     assert document["format"] == FORMAT_NAME and document["version"] == FORMAT_VERSION
@@ -236,13 +241,7 @@ def test_document_round_trip_preserves_name_order(tmp_path):
         blob = db.to_bytes(compress=compress)
         assert (blob[:2] == b"\x1f\x8b") is compress
         assert list(GUIDDatabase.from_bytes(blob).items()) == list(db.items())
-    for name in ("db.json.gz", "db.json", "DB.JSON.GZ"):
-        path = tmp_path / name
-        db.save(path)
-        assert (path.read_bytes()[:2] == b"\x1f\x8b") is name.lower().endswith(".gz")
-        assert list(GUIDDatabase.load(path).items()) == list(db.items())
-    db.save(tmp_path / "forced.json", compress=True)
-    assert (tmp_path / "forced.json").read_bytes()[:2] == b"\x1f\x8b"
+    assert not hasattr(db, "save")  # the core does no file writes (see tests/test_storage.py)
 
 
 def test_serialisation_is_deterministic():
@@ -295,17 +294,49 @@ def test_entry_limit():
         GUIDDatabase.from_document(document, max_entries=-1)
 
 
-def test_byte_and_file_level_errors(tmp_path):
+def test_byte_and_file_level_errors():
     with pytest.raises(ParseError):
         GUIDDatabase.from_bytes(b"\x1f\x8b garbage")
     with pytest.raises(ParseError):
         GUIDDatabase.from_bytes(json.dumps(valid_document()).encode(), max_bytes=10)
+    assert not hasattr(GUIDDatabase, "load")  # user files are read by the plugin's storage module
+
+
+def test_the_core_reads_only_its_own_data_files():
+    assert read_bundled_file(SUPPLEMENT_FILE, MAX_DOCUMENT_BYTES)[:1] == b"{"
+    with pytest.raises(ParseError, match="larger than 10 bytes"):
+        read_bundled_file(SUPPLEMENT_FILE, 10)
     with pytest.raises(OSError):
-        GUIDDatabase.load(tmp_path / "missing.json")
-    big = tmp_path / "big.json"
-    big.write_bytes(json.dumps(valid_document()).encode())
-    with pytest.raises(ParseError):
-        GUIDDatabase.load(big, max_bytes=10)
+        read_bundled_file("missing.json", 100)
+    for name in ("", ".", "..", "../LICENSE", "data/guids.json.gz", "..\\LICENSE",str(Path(bundled_path())), None):
+        with pytest.raises(ValueError):
+            read_bundled_file(name, 100)
+
+
+def test_value_cap_admits_every_valid_document_and_stops_bombs():
+    limit = 300
+    db = GUIDDatabase(source="," * 512)  # a source text full of commas counts too
+    for number in range(limit):
+        guid = GUID.from_bytes(number.to_bytes(4, "little") + bytes(range(1, 13)))
+        db.add(guid, GUIDInfo(f"Name{number}", "IID"))
+        db.add_property_key(guid, number, f"PKEY_P{number}")
+        db.add_progid(f"Prog.Id{number}", guid)
+    document = db.to_document()
+    assert (len(document["entries"]), len(document["propertykeys"]), len(document["progids"])) == (limit,) * 3
+    for text in (json.dumps(document), json.dumps(document, indent=2)):  # compact and pretty-printed
+        for blob in (text.encode(), gzip.compress(text.encode(), mtime=0)):
+            loaded = GUIDDatabase.from_bytes(blob, max_entries=limit)
+            assert loaded.to_document() == document
+    bomb = gzip.compress(b"[" + b"{}," * (12 * limit) + b"{}]", mtime=0)
+    with pytest.raises(ParseError, match="more JSON values"):
+        GUIDDatabase.from_bytes(bomb, max_entries=limit)
+    with pytest.raises(ValueError):
+        GUIDDatabase.from_bytes(text.encode(), max_entries=-1)
+
+
+def test_bundled_and_supplement_files_load_under_the_value_cap():
+    assert len(_shipped(BUNDLED_FILE)) > 15_000
+    assert _shipped(SUPPLEMENT_FILE).progid_count == 50
 
 
 def test_source_is_optional():
@@ -321,6 +352,8 @@ def test_bundled_file_exists_and_is_small():
     path = Path(bundled_path())
     assert path.name == "guids.json.gz" and path.is_file()
     assert path.stat().st_size < 1024 * 1024
+    supplement = Path(supplement_path())
+    assert supplement.name == SUPPLEMENT_FILE and supplement.is_file() and supplement.parent == path.parent
 
 
 def test_bundled_known_answers_from_the_windows_sdk(bundled):
@@ -358,7 +391,7 @@ def test_bundled_names_of_one_guid_follow_the_documented_order(bundled):
     names = [info.symbol for info in bundled.lookup_all("{56A868B1-0AD4-11CE-B03A-0020AF0BA770}")]
     assert names == ["IID_IMediaControl", "LIBID_QuartzNetTypeLib"]
     rank = {"IID": 0, "CLSID": 1, "LIBID": 2, "GUID": 3}
-    for _guid, infos in GUIDDatabase.load(bundled_path()).items():  # the generated part, without the supplement
+    for _guid, infos in _shipped(BUNDLED_FILE).items():  # the generated part, without the supplement
         kinds = [rank[i.kind] for i in infos]
         assert kinds == sorted(kinds)
 
@@ -375,7 +408,7 @@ def _provenance_number(pattern):
 
 
 def test_bundled_counts_match_provenance(bundled):
-    generated = GUIDDatabase.load(bundled_path())
+    generated = _shipped(BUNDLED_FILE)
     assert len(generated) == int(_provenance_number(r"Result: (\d+) distinct GUIDs"))
     assert generated.entry_count == int(_provenance_number(r"distinct GUIDs with (\d+) names"))
     counts = generated.kind_counts()
@@ -389,7 +422,7 @@ def test_bundled_counts_match_provenance(bundled):
     assert sum(len(infos) > 1 for _g, infos in generated.items()) == int(
         _provenance_number(r"(\d+) GUIDs have more than one name"))
     assert "win32metadata 63.0.31" in bundled.source and "curated supplement" in bundled.source
-    supplement = GUIDDatabase.load(supplement_path())
+    supplement = _shipped(SUPPLEMENT_FILE)
     assert supplement.entry_count == int(_provenance_number(r"(\d+) names for \d+ GUIDs"))
     assert supplement.progid_count == int(_provenance_number(r"and\s+(\d+) ProgIDs"))
     assert sum(guid not in generated for guid in supplement) == int(_provenance_number(r"\((\d+) of them not in"))
@@ -402,7 +435,7 @@ def test_bundled_document_checksum_matches_provenance():
     assert hashlib.sha256(document).hexdigest() == _provenance_number(r"decompressed JSON document: \d+ bytes, "
                                                                       r"SHA-256\s+`([0-9a-f]{64})`")
     # The shipped file re-encodes to exactly the same JSON document.
-    assert GUIDDatabase.load(bundled_path()).to_bytes(compress=False) == document
+    assert _shipped(BUNDLED_FILE).to_bytes(compress=False) == document
 
 
 @pytest.mark.parametrize("name", ["interfaces.json.gz", "apis.json.gz"])
@@ -428,7 +461,7 @@ def test_supplement_entries_are_the_documented_ones(bundled):
         "CLSID_MMC20Application", "CLSID_Application"]  # the supplement's name wins
     assert bundled.clsid_for_progid("wscript.shell") == GUID.from_string("{72C24DD5-D70A-438B-8A42-98424B88AFB8}")
     assert bundled.clsid_for_progid("Schedule.Service") == GUID.from_string("{0F87369F-A4E5-4CFC-BD3E-73E6154572DD}")
-    for progid, clsid in GUIDDatabase.load(supplement_path()).progids():
+    for progid, clsid in _shipped(SUPPLEMENT_FILE).progids():
         assert bundled.lookup_kind(clsid, "CLSID") is not None, progid  # every ProgID leads to a named class
 
 

@@ -1,12 +1,13 @@
 """plugin.py: settings, databases, the background task and the command functions."""
 
 import json
+import os
 
 import binaryninja as bn
 import pytest
 
 import comsample as cs
-from com_guid import plugin
+from com_guid import plugin, storage
 from com_guid.core.database import GUIDDatabase, GUIDInfo
 from com_guid.core.errors import ParseError
 
@@ -98,7 +99,7 @@ def test_every_setting_has_a_complete_schema():
 
 def test_current_database_merges_extra_files(tmp_path):
     good = tmp_path / "extra.json.gz"
-    GUIDDatabase([(cs.IID_IWBEMLOCATOR, GUIDInfo("MyLocator", "IID"))], source="mine").save(good)
+    storage.save_database(GUIDDatabase([(cs.IID_IWBEMLOCATOR, GUIDInfo("MyLocator", "IID"))], source="mine"), good)
     bad = tmp_path / "bad.json"
     bad.write_text("{not json", encoding="utf-8")
     options = plugin.Options(plugin.adapter.RunOptions(), True, (str(good), str(bad), str(tmp_path / "missing.json")))
@@ -139,8 +140,8 @@ def test_resolve_task_runs_and_reports():
 
 @pytest.mark.parametrize("filename, expected", [
     ("samples\\client.exe", "client.exe"),
-    ("C:\\Users\\me\\samples\\client.exe", "client.exe"),
-    ("/home/me/samples/client.exe", "client.exe"),
+    ("D:\\work\\samples\\client.exe", "client.exe"),
+    ("/srv/samples/client.exe", "client.exe"),
     ("samples/mixed\\client.exe", "client.exe"),
     ("client.exe", "client.exe"),
     ("samples\\", "samples"),
@@ -174,7 +175,7 @@ def test_report_can_be_switched_off(registered):
 
 def test_extra_database_is_named_in_the_report(registered, tmp_path):
     extra = tmp_path / "extra.json"
-    GUIDDatabase([(cs.UNKNOWN_CLSID, GUIDInfo("SampleImplant", "CLSID"))]).save(extra)
+    storage.save_database(GUIDDatabase([(cs.UNKNOWN_CLSID, GUIDInfo("SampleImplant", "CLSID"))]), extra)
     set_value("databasePaths", [str(extra)])
     bv = cs.build_view()
     plugin.resolve_view(bv)
@@ -215,29 +216,64 @@ def test_define_guid_command():
     assert bn.MESSAGES == []  # headless: the log only
     bn.STATE["ui"] = True
     plugin.define_guid_command(bv, cs.guid_address(cs.IID_ITASKSERVICE))
-    assert bn.MESSAGES[-1][1].endswith("typed as IID")  # the UI shows the outcome
+    assert bn.MESSAGES[-1][1].endswith("typed as IID</p>")  # the UI shows the outcome
 
 
 def test_define_interfaces_command():
     bv = cs.build_view()
-    text = plugin.define_interfaces_command(bv)
+    task = plugin.define_interfaces_command(bv)
+    assert isinstance(task, bn.BackgroundTaskThread) and task.can_cancel and task.finished
+    text = task.text
     assert text.startswith("defined: IBackgroundCopyJob, IBackgroundCopyManager, IClassFactory") and text.endswith("already present: none")
-    assert plugin.define_interfaces_command(bv).startswith("defined: none; already present: IBackgroundCopyJob")
+    assert plugin.define_interfaces_command(bv).text.startswith("defined: none; already present: IBackgroundCopyJob")
 
 
 def test_search_command():
     bv = cs.build_view()
     bn.queue_response("get_text_line_input", "IWbemLocator")
-    text = plugin.search_command(bv)
+    text = plugin.search_command(bv).text
     assert "| {DC12A687-737F-11CF-884D-00AA004B2E24} | IID_IWbemLocator | IID |" in text
-    assert bn.REPORTS[-1][1] == "COM GUID Resolver: search"
+    assert bn.REPORTS[-1][1] == "COM GUID Resolver: search" and bn.REPORTS[-1][2] == text
     bn.queue_response("get_text_line_input", "{4590F811-1D3A-11D0-891F-00AA004B2E24}")
-    assert "CLSID_WbemLocator" in plugin.search_command(bv)
+    assert "CLSID_WbemLocator" in plugin.search_command(bv).text
     assert plugin.search_command(bv) is None  # dialog cancelled
 
 
+def test_search_command_runs_a_cancellable_background_task():
+    bv = cs.build_view()
+    bn.queue_response("get_text_line_input", "WbemLocator")
+    task = plugin.search_command(bv)
+    assert isinstance(task, plugin.SearchTask) and isinstance(task, bn.BackgroundTaskThread)
+    assert task.started and task.finished and task.can_cancel
+    assert any(text.startswith("COM GUID Resolver: searching 0x") for text in task.progress_history)
+    assert bn.PROMPTS[0][0] == "get_text_line_input"  # asked before the task started
+
+
+def test_cancelled_search_shows_no_report():
+    task = plugin.SearchTask(cs.build_view(), "WbemLocator")
+    task.cancelled = True
+    task.start()
+    assert task.text is None and bn.REPORTS == []
+    assert any(level == "warn" and "search cancelled" in text for level, text, _n in bn.LOG)
+
+
+def test_search_failures_are_logged(monkeypatch):
+    def explode(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(plugin.adapter, "find_guid_occurrences", explode)
+    bn.STATE["ui"] = True
+    task = plugin.SearchTask(cs.build_view(), "WbemLocator")
+    task.start()
+    assert task.finished and task.text is None
+    assert any(level == "error" and "boom" in text for level, text, _n in bn.LOG)
+    assert bn.MESSAGES[-1][1].startswith("<p>COM GUID Resolver: search failed: boom")
+
+
 def test_database_command():
-    text = plugin.database_command(cs.build_view())
+    task = plugin.database_command(cs.build_view())
+    assert task.can_cancel and task.finished
+    text = task.text
     assert "- GUIDs: 15441" in text and "win32metadata 63.0.31" in text and "curated supplement" in text
     assert "- Interfaces with vtables: 7845" in text and "- APIs with argument roles: 1112" in text
     assert "- Property keys: 2308" in text and "- ProgIDs: 50" in text and "could not be loaded" not in text
@@ -253,7 +289,7 @@ def test_safe_wrappers():
     assert bn.MESSAGES == []
     bn.STATE["ui"] = True
     wrapped(None)
-    assert bn.MESSAGES[-1][:2] == (plugin.MENU, "bad input")
+    assert bn.MESSAGES[-1][:2] == (plugin.MENU, "<p>bad input</p>")
 
     def check(bv):
         raise RuntimeError("no")
@@ -275,3 +311,129 @@ def test_command_table_matches_registration():
     plugin_commands = {name for _m, name, _d, _a, _c in plugin.COMMANDS}
     assert len(plugin_commands) == len(plugin.COMMANDS)
     assert all(callable(action) and callable(check) for _m, _n, _d, action, check in plugin.COMMANDS)
+
+
+# --------------------------------------------------------------------------- extra databases are parsed once
+
+
+def test_an_unchanged_extra_database_is_parsed_once(tmp_path, monkeypatch):
+    path = tmp_path / "extra.json"
+    storage.save_database(GUIDDatabase([(cs.UNKNOWN_CLSID, GUIDInfo("SampleImplant", "CLSID"))]), path)
+    plugin._forget_extra_database(str(path))
+    loads = []
+    original = storage.load_database
+
+    def counting(source, **kwargs):
+        if os.fspath(source) == str(path):
+            loads.append(source)
+        return original(source, **kwargs)
+
+    monkeypatch.setattr(storage, "load_database", counting)
+    options = plugin.Options(plugin.adapter.RunOptions(), True, (str(path),))
+    first = plugin.current_database(options)
+    second = plugin.current_database(options)
+    assert loads == [str(path)]  # the second call reused the parsed file
+    assert first.loaded == second.loaded == [str(path)]
+    assert second.database.lookup(cs.UNKNOWN_CLSID) == GUIDInfo("SampleImplant", "CLSID")
+    status = os.stat(path)
+    os.utime(path, ns=(status.st_atime_ns, status.st_mtime_ns + 2_000_000_000))  # touched: parsed again
+    plugin.current_database(options)
+    assert len(loads) == 2
+    plugin.current_database(options)
+    assert len(loads) == 2
+    storage.save_database(GUIDDatabase([(cs.UNKNOWN_CLSID, GUIDInfo("OtherName", "CLSID"))]), path)
+    os.utime(path, ns=(status.st_atime_ns, status.st_mtime_ns + 2_000_000_000))  # same time, another size
+    assert plugin.current_database(options).database.lookup(cs.UNKNOWN_CLSID) == GUIDInfo("OtherName", "CLSID")
+    assert len(loads) == 3
+    path.unlink()
+    selection = plugin.current_database(options)  # a file that is gone is skipped as before
+    assert selection.loaded == [] and [p for p, _reason in selection.skipped] == [str(path)]
+
+
+def test_name_guid_here_refreshes_the_cached_database(registered, tmp_path):
+    path = tmp_path / "mine.json"
+    storage.save_database(GUIDDatabase([(cs.UNKNOWN_IID, GUIDInfo("Old", "IID"))], source="mine"), path)
+    bn.Settings().set_string_list(f"{plugin.SETTINGS_GROUP}.databasePaths", [str(path)])
+    options = plugin.Options.from_settings()
+    assert plugin.current_database(options).database.lookup(cs.UNKNOWN_CLSID) is None  # now cached
+    bn.queue_response("get_choice_input", 1)
+    bn.queue_response("get_text_line_input", "SampleImplant")
+    plugin.name_guid_command(cs.build_view(), cs.guid_address(cs.UNKNOWN_CLSID))
+    assert plugin.current_database(options).database.lookup(cs.UNKNOWN_CLSID) == GUIDInfo("SampleImplant", "CLSID")
+
+
+# --------------------------------------------------------------------------- one writer per view
+
+
+def test_a_second_writer_on_the_same_view_is_refused():
+    bv = cs.build_view()
+    inner = []
+
+    class Outer(plugin.ResolveTask):
+        def _run(self):
+            assert plugin._claim(self.bv)  # as resolve_view does before it starts the task
+            inner.append(plugin.resolve_view(self.bv))
+            inner.append(plugin.preview_view(self.bv))
+            inner.append(plugin.resolve_function(self.bv, self.bv.functions[0]))
+            inner.append(plugin.define_guid_command(self.bv, cs.guid_address(cs.IID_ITASKSERVICE)))
+            inner.append(plugin.name_guid_command(self.bv, cs.guid_address(cs.UNKNOWN_IID)))
+            inner.append(plugin.remove_command(self.bv))
+            assert plugin.resolve_view(cs.build_view()) is not None  # another view is not blocked
+            raise RuntimeError("boom")
+
+    bn.STATE["ui"] = True
+    bn.queue_response("show_message_box", bn.MessageBoxButtonResult.YesButton)  # the removal's question
+    Outer(bv, "outer").start()
+    assert inner == [None] * 6
+    assert bv.user_symbols == {} and [p[0] for p in bn.PROMPTS] == ["show_message_box"]  # no other dialog
+    busy = [m for m in bn.MESSAGES if m[1] == f"<p>{plugin.BUSY_TEXT}</p>"]
+    assert len(busy) == 6 and all(m[3] == bn.MessageBoxIcon.WarningIcon for m in busy)
+    assert any(level == "error" and "boom" in text for level, text, _n in bn.LOG)
+    bn.STATE["ui"] = False
+    task = plugin.resolve_view(bv)  # released although the outer task failed
+    assert task is not None and task.result is not None and bv.user_symbols
+    assert plugin.define_guid_command(bv, cs.guid_address(cs.IID_ITASKSERVICE)) is not None
+
+
+def test_a_failing_start_releases_the_view(monkeypatch):
+    bv = cs.build_view()
+
+    def broken_start(self):
+        raise RuntimeError("no thread")
+
+    monkeypatch.setattr(plugin.ResolveTask, "start", broken_start)
+    with pytest.raises(RuntimeError):
+        plugin.resolve_view(bv)
+    monkeypatch.undo()
+    assert plugin.resolve_view(bv) is not None
+
+
+def test_views_are_told_apart_by_their_session():
+    first, second = cs.build_view(), cs.build_view()
+    assert plugin._view_key(first) != plugin._view_key(second)
+    assert plugin._view_key(first) == plugin._view_key(first)
+
+    class Bare:
+        pass
+
+    bare = Bare()
+    assert plugin._view_key(bare) == ("object", id(bare))
+    assert plugin._claim(bare) and not plugin._claim(bare)
+    plugin._release(bare)
+    assert plugin._claim(bare)
+    plugin._release(bare)
+
+
+# --------------------------------------------------------------------------- message boxes
+
+
+def test_message_boxes_show_names_from_the_binary_literally():
+    bn.STATE["ui"] = True
+    plugin._notify("CComPtr<IUnknown>::CoCreateInstance & [x](https://x.example)\nnext line", warning=True)
+    title, text, buttons, icon = bn.MESSAGES[-1]
+    assert text == "<p>CComPtr&lt;IUnknown&gt;::CoCreateInstance &amp; [x](https://x.example)<br>next line</p>"
+    assert (title, buttons, icon) == (plugin.MENU, bn.MessageBoxButtonSet.OKButtonSet, bn.MessageBoxIcon.WarningIcon)
+    assert bn.LOG[-1][1] == "CComPtr<IUnknown>::CoCreateInstance & [x](https://x.example)\nnext line"  # log as is
+    bn.queue_response("show_message_box", bn.MessageBoxButtonResult.YesButton)
+    assert plugin.adapter.ask_yes_no(plugin.MENU, "Remove <all>?")
+    assert bn.MESSAGES[-1][1] == "<p>Remove &lt;all&gt;?</p>"

@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from com_guid import storage
 from com_guid.core.database import GUIDDatabase
 from com_guid.core.errors import ParseError
 from com_guid.core.guid import GUID
@@ -256,7 +257,7 @@ def test_command_line_end_to_end(tmp_path, capsys):
     winmd.write_bytes(WINMD)
     output = tmp_path / "out.json.gz"
     assert tool.main([str(winmd), str(output), "--source", "synthetic test"]) == 0
-    db = GUIDDatabase.load(output)
+    db = storage.load_database(output)
     assert len(db) == 7 and db.source == "synthetic test"
     printed = capsys.readouterr().out
     assert "interfaces: 1" in printed and "coclasses: 2" in printed
@@ -269,6 +270,10 @@ def test_command_line_end_to_end(tmp_path, capsys):
                       str(interfaces), "--apis-db", str(roles)]) == 0
     snapshot = json.loads(apis.read_text(encoding="utf-8"))
     assert "CoCreateInstance" in snapshot["missing"] and snapshot["functions"] == {}
+    packed = tmp_path / "apis.json.gz"  # a .gz snapshot: the same JSON bytes, gzip with mtime 0
+    assert tool.main([str(winmd), str(tmp_path / "third.json"), "--apis", str(packed)]) == 0
+    assert gzip.decompress(packed.read_bytes()) == apis.read_bytes() and packed.read_bytes()[4:8] == bytes(4)
+    assert b"\r" not in apis.read_bytes()
     document = json.loads(gzip.decompress(interfaces.read_bytes()))
     assert document["format"] == "com-guid-interfaces" and [e[0] for e in document["interfaces"]] == ["IFoo"]
     assert json.loads(roles.read_text(encoding="utf-8"))["apis"] == [
@@ -327,18 +332,18 @@ def test_fuzz_compressed_integers():
 def test_regenerating_the_bundled_database_is_reproducible(tmp_path):
     """All three generated files, and both snapshots, equal what Windows.Win32.winmd gives today."""
     data = ROOT / "com_guid" / "data"
-    source = GUIDDatabase.load(data / "guids.json.gz").source
+    source = storage.load_database(data / "guids.json.gz").source
     out = {name: tmp_path / name for name in ("guids.json.gz", "interfaces.json.gz", "apis.json.gz",
-                                              "vtables.json", "apis.json")}
+                                              "vtables.json", "snapshot-apis.json.gz")}
     assert tool.main([os.environ["COM_GUID_WINMD"], str(out["guids.json.gz"]), "--source", source,
                       "--interfaces", str(out["interfaces.json.gz"]), "--apis-db", str(out["apis.json.gz"]),
-                      "--vtables", str(out["vtables.json"]), "--apis", str(out["apis.json"])]) == 0
+                      "--vtables", str(out["vtables.json"]), "--apis", str(out["snapshot-apis.json.gz"])]) == 0
     for name in ("guids.json.gz", "interfaces.json.gz", "apis.json.gz"):
         assert gzip.decompress(out[name].read_bytes()) == gzip.decompress((data / name).read_bytes()), name
     assert out["vtables.json"].read_text(encoding="utf-8") == (ROOT / "tests" / "data" /
                                                                "win32metadata_vtables.json").read_text(encoding="utf-8")
-    assert out["apis.json"].read_text(encoding="utf-8") == (ROOT / "tests" / "data" /
-                                                            "win32metadata_apis.json").read_text(encoding="utf-8")
+    assert gzip.decompress(out["snapshot-apis.json.gz"].read_bytes()) == gzip.decompress(
+        (ROOT / "tests" / "data" / "win32metadata_apis.json.gz").read_bytes())
 
 
 # --------------------------------------------------------------------------- interface, API and property-key helpers

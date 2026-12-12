@@ -76,7 +76,10 @@ def address_link(address: int) -> str:
 
 
 def _cell(value: object) -> str:
-    text = str(value).replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
+    """``value`` as inert Markdown text: text from the binary (strings, symbol names) must not become a link,
+    inline HTML or a table break.  Backslash first, ``&`` before the entities that use it."""
+    text = (str(value).replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`").replace("&", "&amp;")
+            .replace("<", "&lt;").replace(">", "&gt;").replace("[", "\\[").replace("]", "\\]"))
     return " ".join(text.split())
 
 

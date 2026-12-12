@@ -4,7 +4,7 @@
 loaded lazily from ``data/interfaces.json.gz``) to its complete vtable,
 inherited slots included.  Seven interfaces that are common in Windows
 malware and tooling are written out by hand (:data:`HANDWRITTEN_VTABLES`,
-with the Windows SDK spellings ``REFIID``/``BSTR``/``LPCWSTR``); they take
+with the Windows API type names ``REFIID``/``BSTR``/``LPCWSTR``); they take
 precedence over the generated entries, and the test suite checks them against
 win32metadata.
 
@@ -23,15 +23,16 @@ definitions that win32metadata provides (:class:`CatalogType`).
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import (Callable, Collection, Container, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional,
                     Sequence, Set, Tuple)
 
-from .database import data_path, is_valid_name
+from .database import is_valid_name, read_bundled_file
 from .errors import ParseError
 from .guid import GUID
-from .jsonio import decode_json, read_file_capped
+from .jsonio import decode_json
 
 __all__ = [
     "COMMON_INTERFACES",
@@ -427,7 +428,7 @@ _IBACKGROUNDCOPYMANAGER = _derive("IBackgroundCopyManager", _IUNKNOWN, "5CE34C0D
                                         ("LPWSTR*", "pErrorDescription"))),
 ))
 
-#: The hand-written vtables (Windows SDK spellings); they win over the generated catalog.
+#: The hand-written vtables (Windows API type names); they win over the generated catalog.
 HANDWRITTEN_VTABLES: Mapping[str, InterfaceVTable] = MappingProxyType({v.name: v for v in (
     _IUNKNOWN, _IDISPATCH, _ICLASSFACTORY, _IWBEMLOCATOR, _IWBEMSERVICES, _ITASKSERVICE, _IBACKGROUNDCOPYMANAGER,
 )})
@@ -453,6 +454,11 @@ class InterfaceCatalog(Mapping[str, InterfaceVTable]):
     inherited slots of the base chain flattened in, and cached.  Entries of
     ``overrides`` (the hand-written vtables) replace generated ones, also as
     bases.  :class:`ParseError` reports a malformed document.
+
+    The first use may come from several threads at once (two analyses in the
+    background, a command on the main thread): the document is loaded once,
+    under a lock, and ``_raw`` is published only after everything else it
+    stands for, so a thread that sees it loaded sees a complete catalog.
     """
 
     def __init__(self, loader: Optional[Callable[[], object]] = None, *,
@@ -465,6 +471,7 @@ class InterfaceCatalog(Mapping[str, InterfaceVTable]):
         self._built: Dict[str, InterfaceVTable] = {}
         self.source = ""
         self._error: Optional[str] = None
+        self._lock = threading.Lock()
 
     @property
     def error(self) -> Optional[str]:
@@ -479,28 +486,38 @@ class InterfaceCatalog(Mapping[str, InterfaceVTable]):
     # -- loading
 
     def _load(self) -> Dict[str, tuple]:
-        if self._raw is not None:
-            return self._raw
-        raw: Dict[str, tuple] = {}
-        types: Dict[str, CatalogType] = {}
-        if self._loader is not None:
-            try:
-                document = self._loader()
-                raw, types, self.source = _parse_interfaces(document)
-            except (OSError, ParseError) as exc:  # keep the hand-written vtables usable
-                self._error = str(exc)
-                raw, types = {}, {}
-        self._raw, self._types = raw, types
-        by_iid: Dict[GUID, str] = {}
-        for name in sorted(raw):
-            iid = raw[name][1]
-            if iid is not None:
-                by_iid.setdefault(iid, name)
-        for vtable in self._overrides.values():
-            if vtable.iid is not None:
-                by_iid[vtable.iid] = vtable.name
-        self._by_iid = by_iid
-        return raw
+        loaded = self._raw
+        if loaded is not None:
+            return loaded
+        with self._lock:
+            if self._raw is not None:  # another thread loaded it while this one waited
+                return self._raw
+            raw: Dict[str, tuple] = {}
+            types: Dict[str, CatalogType] = {}
+            source = ""
+            error: Optional[str] = None
+            if self._loader is not None:
+                try:
+                    document = self._loader()
+                    raw, types, source = _parse_interfaces(document)
+                except (OSError, ParseError) as exc:  # keep the hand-written vtables usable
+                    error = str(exc)
+                    raw, types, source = {}, {}, ""
+            by_iid: Dict[GUID, str] = {}
+            for name in sorted(raw):
+                iid = raw[name][1]
+                if iid is not None:
+                    by_iid.setdefault(iid, name)
+            for vtable in self._overrides.values():
+                iid = vtable.iid
+                if iid is not None:
+                    by_iid[iid] = vtable.name
+            self._types = types
+            self._by_iid = by_iid
+            self._error = error
+            self.source = source
+            self._raw = raw  # last: readers that see it loaded see everything above
+            return raw
 
     @property
     def types(self) -> Mapping[str, CatalogType]:
@@ -595,9 +612,11 @@ def _parse_interfaces(document: object) -> Tuple[Dict[str, tuple], Dict[str, Cat
             for position, (method_name, ret, params) in enumerate(methods):
                 if not isinstance(params, list):
                     raise ValueError("bad parameter list")
+                if not all(isinstance(p, list) and len(p) == 3 for p in params):
+                    raise ValueError("bad parameter entry")
                 own.append(VTableMethod(position, method_name, ret, tuple((p[0], p[1]) for p in params),
                                         tuple(p[2] for p in params)))
-        except (TypeError, ValueError, IndexError) as exc:  # ParseError is a ValueError
+        except (TypeError, ValueError, LookupError) as exc:  # ParseError is a ValueError; LookupError: Index/Key
             raise ParseError(f"interface entry {number}: {exc}") from None
         if name in raw:
             raise ParseError(f"interface {name} is listed twice")
@@ -620,7 +639,7 @@ def _parse_interfaces(document: object) -> Tuple[Dict[str, tuple], Dict[str, Cat
 
 
 def _bundled_interfaces() -> object:
-    return decode_json(read_file_capped(data_path(INTERFACES_FILE), MAX_INTERFACES_BYTES),
+    return decode_json(read_bundled_file(INTERFACES_FILE, MAX_INTERFACES_BYTES),
                        max_bytes=MAX_INTERFACES_BYTES, what="interface database")
 
 

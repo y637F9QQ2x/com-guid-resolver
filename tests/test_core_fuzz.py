@@ -3,6 +3,7 @@
 Every test runs at least 2000 iterations with ``random.Random(42)`` so failures are reproducible.
 """
 
+import copy
 import gzip
 import json
 import random
@@ -10,13 +11,15 @@ import string
 
 import pytest
 
-from com_guid.core.comcalls import API_SPECS, QUERY_INTERFACE, Arg, CallSite, normalize_api_name, resolve_call
+from com_guid.core.comcalls import (API_SPECS, HANDWRITTEN_SPECS, QUERY_INTERFACE, ApiCatalog, Arg, CallSite,
+                                    _parse_apis, normalize_api_name, resolve_call)
 from com_guid.core.database import GUIDDatabase, GUIDInfo, split_symbol
 from com_guid.core.errors import ParseError
 from com_guid.core.guid import GUID, MIN_DISTINCT_BYTES, OLE_DATA4, RFC_VERSIONS, plausible_guid_bytes, scan_guids
 from com_guid.core.jsonio import decode_json, decompress_capped
 from com_guid.core.naming import plan_guid_annotations
 from com_guid.core.reader import ByteReader
+from com_guid.core.vtable import HANDWRITTEN_VTABLES, InterfaceCatalog, _parse_interfaces
 
 ITERATIONS = 2000
 SEED = 42
@@ -282,7 +285,7 @@ def test_fuzz_json_decoder():
             if rng.random() < 0.5:
                 blob = mutate(rng, blob)
         try:
-            decode_json(blob, max_bytes=4096)
+            decode_json(blob, max_bytes=4096, max_values=rng.choice([None, None, 0, 1, 3, 8, 100]))
         except ParseError:
             pass
 
@@ -356,3 +359,127 @@ def test_fuzz_call_resolution_and_planning():
         first = plan_guid_annotations([], calls)
         assert first == plan_guid_annotations([], list(reversed(calls)))
         assert [a.address for a in first] == sorted({a.address for a in first})
+
+
+# --------------------------------------------------------------------------- interface and API catalog documents
+
+INTERFACES_DOCUMENT = {
+    "format": "com-guid-interfaces", "version": 1, "source": "fuzz",
+    "interfaces": [
+        ["IFoo", "IUnknown", "11111111-2222-4333-8444-555555555555", [
+            ["GetRect", "HRESULT", [["RECT*", "prc", "o"]]],
+            ["Open", "HRESULT", [["REFIID", "riid", "k"], ["void**", "ppv", "oc"]]],
+            ["Release", "ULONG", []],
+        ]],
+        ["IBar", "IFoo", "22222222-3333-4444-8555-666666666666", [["Paint", "HRESULT", [["POINT", "pt", ""]]]]],
+        ["INoGuid", "", "", [["Ping", "void", []]]],
+    ],
+    "types": [
+        ["MODE", "typedef", "int32_t"],
+        ["RECT", "struct", 0, [["int32_t", "left", 0], ["POINT*", "anchor", 0]]],
+        ["POINT", "struct", 0, [["int32_t", "x", 0], ["int32_t", "y", 0]]],
+    ],
+}
+APIS_DOCUMENT = {
+    "format": "com-guid-apis", "version": 1, "source": "fuzz",
+    "apis": [
+        ["MyCreate", "my.dll", {"guids": [["CLSID", 0], ["IID", 1], ["IID", 3]], "iid": 1, "out": 2}],
+        ["MyOpen", "x.dll", {"guids": [["SID", 0]], "out": 1, "out_interface": "IStream",
+                             "extra_outs": [[2, "IBindCtx"]], "multi_qi": [3, 4]}],
+        ["MakeStream", "shlwapi.dll", {"guids": [], "returns": "IStream"}],
+    ],
+}
+_JUNK = [None, True, 0, -1, 7, 2 ** 70, "", "x", "IFoo", "int32_t", "1bad", [], [[]], ["a", "b"], [1, 2, 3],
+         {}, {"a": 1}, {"guids": 1}, [["IID", 0]], [{"a": 1}], "x" * 200]
+
+
+def _containers(node, found):
+    """Every list and dict inside ``node`` (``node`` included)."""
+    if isinstance(node, (list, dict)):
+        found.append(node)
+        for value in (node if isinstance(node, list) else node.values()):
+            _containers(value, found)
+    return found
+
+
+def _mutate_tree(rng, document):
+    """Type swaps, truncation, dropped and extra fields anywhere in a JSON-like document."""
+    if rng.random() < 0.03:
+        return rng.choice(_JUNK)
+    for _ in range(rng.randrange(1, 4)):
+        container = rng.choice(_containers(document, []))
+        choice = rng.randrange(4)
+        if isinstance(container, list):
+            if choice == 0 and container:  # type swap
+                container[rng.randrange(len(container))] = copy.deepcopy(rng.choice(_JUNK))
+            elif choice == 1:  # truncation
+                del container[rng.randrange(len(container) + 1):]
+            elif choice == 2 and container:  # dropped field
+                del container[rng.randrange(len(container))]
+            else:  # extra field
+                container.insert(rng.randrange(len(container) + 1), copy.deepcopy(rng.choice(_JUNK)))
+        else:
+            keys = list(container)
+            if choice == 0 and keys:
+                container[rng.choice(keys)] = copy.deepcopy(rng.choice(_JUNK))
+            elif choice in (1, 2) and keys:
+                del container[rng.choice(keys)]
+            else:
+                key = rng.choice(["extra", "format", "version", "source", "guids", "out", "iid"])
+                container[key] = copy.deepcopy(rng.choice(_JUNK))
+    return document
+
+
+def _long_base_chain(rng):
+    """An interface chain deeper than the catalog follows, possibly closed into a cycle."""
+    length = rng.randrange(1, 90)
+    interfaces = [[f"IChain{n}", f"IChain{n - 1}" if n else "IUnknown", "", [["M", "HRESULT", []]]]
+                  for n in range(length)]
+    if rng.random() < 0.3:
+        interfaces[0][1] = f"IChain{length - 1}"
+    return dict(INTERFACES_DOCUMENT, interfaces=interfaces)
+
+
+def test_fuzz_interface_catalog_documents():
+    rng = random.Random(SEED)
+    parsed = 0
+    for _ in range(ITERATIONS):
+        document = _long_base_chain(rng) if rng.random() < 0.1 else _mutate_tree(
+            rng, copy.deepcopy(INTERFACES_DOCUMENT))
+        try:
+            _parse_interfaces(document)
+            parsed += 1
+        except ParseError:
+            pass
+        cat = InterfaceCatalog.from_document(document)
+        error = cat.error  # never raises
+        assert error is None or isinstance(error, str)
+        assert cat["IUnknown"] is HANDWRITTEN_VTABLES["IUnknown"] and "IDispatch" in cat
+        assert cat.name_for_iid(HANDWRITTEN_VTABLES["IDispatch"].iid) == "IDispatch"
+        for name in list(cat)[:20]:
+            try:  # building a vtable may fail lazily on a broken base chain, with ParseError only
+                vtable = cat[name]
+                assert vtable.name == name
+                cat.derives_from(name, "IUnknown")
+            except ParseError:
+                pass
+    assert parsed > 0
+
+
+def test_fuzz_api_catalog_documents():
+    rng = random.Random(SEED)
+    parsed = 0
+    for _ in range(ITERATIONS):
+        document = _mutate_tree(rng, copy.deepcopy(APIS_DOCUMENT))
+        try:
+            _parse_apis(document)
+            parsed += 1
+        except ParseError:
+            pass
+        cat = ApiCatalog.from_document(document)
+        error = cat.error  # never raises
+        assert error is None or isinstance(error, str)
+        assert cat["CoCreateInstance"] is HANDWRITTEN_SPECS["CoCreateInstance"]
+        for name in cat:
+            assert cat[name].name == name
+    assert parsed > 0

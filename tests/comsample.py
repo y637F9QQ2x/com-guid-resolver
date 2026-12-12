@@ -152,7 +152,7 @@ def build_view(*, windows=True, arch="x86_64", library_types=()):
         bn.Segment(DATA, BASE + SIZE, bn.SegmentFlag.SegmentReadable | bn.SegmentFlag.SegmentWritable),
     ]
     bv = bn.BinaryView(bytes(data), start=BASE, arch=arch, segments=segments, windows=windows,
-                       library_types=library_types, filename="C:\\samples\\client.exe")
+                       library_types=library_types, filename="D:\\samples\\client.exe")
     bv.add_auto_symbol(bn.SymbolType.ImportAddressSymbol, IAT_COCREATEINSTANCE, "CoCreateInstance")
     bv.add_auto_symbol(bn.SymbolType.ImportAddressSymbol, IAT_LOADREGTYPELIB, "LoadRegTypeLib")
     bv.add_auto_symbol(bn.SymbolType.ImportAddressSymbol, IAT_COGETCLASSOBJECT, "__imp_CoGetClassObject")

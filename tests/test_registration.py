@@ -123,8 +123,8 @@ def test_registered_actions_work_through_the_wrappers(unload):
     summary = commands[f"{MENU}\\Show GUID Database Summary"]
     bv = bn.BinaryView(b"\x00" * 64)
     assert summary["is_valid"](bv) is True and summary["is_valid"](None) is False
-    text = summary["action"](bv)
-    assert text.startswith("# GUID database") and bn.REPORTS
+    task = summary["action"](bv)
+    assert task.text.startswith("# GUID database") and bn.REPORTS and task.can_cancel
     function_command = commands[f"{MENU}\\Resolve COM Calls in Current Function"]
     assert function_command["is_valid"](None, None) is False
     address_command = commands[f"{MENU}\\Define GUID Here"]

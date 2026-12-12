@@ -6,13 +6,16 @@ import dataclasses
 import functools
 import json
 import os
+import threading
 import traceback
 from dataclasses import dataclass
-from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import binaryninja as bn
 
 from . import bn_adapter as adapter
+from . import storage
+from .core import database as core_database
 from .core.comcalls import API_SPECS
 from .core.database import KIND_CLSID, KIND_GUID, KIND_IID, KIND_LIBID, GUIDDatabase, load_bundled, merged_database
 from .core.errors import ParseError
@@ -28,6 +31,7 @@ __all__ = [
     "ResolveTask",
     "SETTINGS",
     "SETTINGS_GROUP",
+    "SearchTask",
     "current_database",
     "register",
 ]
@@ -249,6 +253,32 @@ class DatabaseSelection(NamedTuple):
     skipped: List[Tuple[str, str]]
 
 
+# Extra databases parsed in this process: path -> (st_mtime_ns, st_size, database).  Parsing one can take seconds
+# (up to 32 MiB of JSON), so it is done again only when the file changed.  The cached databases are only read
+# (merged_database copies the bundled one and merges them into the copy).
+_EXTRA_DATABASES: Dict[str, Tuple[int, int, GUIDDatabase]] = {}
+_EXTRA_LOCK = threading.Lock()
+
+
+def _extra_database(path: str) -> GUIDDatabase:
+    """``storage.load_database(path)``, parsed again only when the file's modification time or size changed."""
+    status = os.stat(path)
+    stamp = (status.st_mtime_ns, status.st_size)
+    with _EXTRA_LOCK:
+        cached = _EXTRA_DATABASES.get(path)
+    if cached is not None and (cached[0], cached[1]) == stamp:
+        return cached[2]
+    database = storage.load_database(path)
+    with _EXTRA_LOCK:
+        _EXTRA_DATABASES[path] = (stamp[0], stamp[1], database)
+    return database
+
+
+def _forget_extra_database(path: str) -> None:
+    with _EXTRA_LOCK:
+        _EXTRA_DATABASES.pop(path, None)
+
+
 def current_database(options: Optional[Options] = None) -> DatabaseSelection:
     """The bundled database merged with the configured extra files, and which files loaded or not."""
     extras = []
@@ -256,7 +286,7 @@ def current_database(options: Optional[Options] = None) -> DatabaseSelection:
     skipped: List[Tuple[str, str]] = []
     for path in (options.database_paths if options else ()):
         try:
-            extras.append(GUIDDatabase.load(path))
+            extras.append(_extra_database(path))
             loaded.append(path)
         except (OSError, ParseError) as exc:
             reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
@@ -285,6 +315,46 @@ def _notify(text: str, *, error: bool = False, warning: bool = False, title: str
     return text
 
 
+# --------------------------------------------------------------------------- one writer per view
+
+# Views that a run, a removal or a GUID definition is changing now.  The plugin's per-view state is read at the
+# start of such a change and stored at its end, so two of them at once on one view would lose each other's records.
+_BUSY: Set[object] = set()
+_BUSY_LOCK = threading.Lock()
+BUSY_TEXT = f"{MENU} is already working on this view; wait for it or cancel it"
+
+
+def _view_key(bv) -> object:
+    """A key for the view that is the same in every callback (Python wrapper objects are not)."""
+    file = getattr(bv, "file", None)
+    try:
+        session = getattr(file, "session_id", None) if file is not None else None
+    except Exception:  # an API without session IDs
+        session = None
+    if isinstance(session, int) and not isinstance(session, bool):
+        return ("session", session)
+    return ("object", id(file) if file is not None else id(bv))
+
+
+def _claim(bv) -> bool:
+    """Mark the view as being changed; False when something else is changing it already."""
+    key = _view_key(bv)
+    with _BUSY_LOCK:
+        if key in _BUSY:
+            return False
+        _BUSY.add(key)
+        return True
+
+
+def _release(bv) -> None:
+    with _BUSY_LOCK:
+        _BUSY.discard(_view_key(bv))
+
+
+def _refuse_busy() -> None:
+    _notify(BUSY_TEXT, warning=True)
+
+
 # --------------------------------------------------------------------------- background task
 
 
@@ -300,7 +370,8 @@ def _view_title(bv) -> str:
 
 
 class ResolveTask(bn.BackgroundTaskThread):
-    """Run :func:`.bn_adapter.run` and show the report."""
+    """Run :func:`.bn_adapter.run` and show the report.  The commands claim the view before they start the task;
+    the task releases it when it ends, also after an error."""
 
     def __init__(self, bv, title: str, functions: Optional[Sequence[object]] = None,
                  options: Optional[Options] = None, *, preview: bool = False) -> None:
@@ -319,6 +390,8 @@ class ResolveTask(bn.BackgroundTaskThread):
             adapter.log("error", f"{self.title} failed:\n{traceback.format_exc()}")
             if adapter.ui_enabled():
                 adapter.show_message(MENU, f"{self.title} failed: {exc}\n\nThe log has the details.", error=True)
+        finally:
+            _release(self.bv)
 
     def _set_progress(self, text: str) -> None:
         self.progress = f"{MENU}: {text}"
@@ -361,6 +434,85 @@ class ResolveTask(bn.BackgroundTaskThread):
                                 results_plaintext(self.title, **arguments))
 
 
+class _CommandTask(bn.BackgroundTaskThread):
+    """Run ``work(task)`` of a command in the background (with Cancel); ``text`` is what it showed.
+
+    ``release``: the command claimed the view, and the task releases it when it ends, also after an error.
+    """
+
+    def __init__(self, bv, title: str, work: Callable[["_CommandTask"], Optional[str]], *,
+                 release: bool = False) -> None:
+        super().__init__(f"{MENU}: {title}", True)
+        self.bv = bv
+        self.title = title
+        self.work = work
+        self.release = release
+        self.text: Optional[str] = None
+
+    def is_cancelled(self) -> bool:
+        return bool(self.cancelled)
+
+    def run(self) -> None:
+        try:
+            self.text = self.work(self)
+        except Exception as exc:
+            adapter.log("error", f"{MENU}: {self.title} failed:\n{traceback.format_exc()}")
+            if adapter.ui_enabled():
+                adapter.show_message(MENU, f"{MENU}: {self.title} failed: {exc}\n\nThe log has the details.",
+                                     error=True)
+        finally:
+            if self.release:
+                _release(self.bv)
+
+
+class SearchTask(bn.BackgroundTaskThread):
+    """Look ``query`` up in the database and find the GUIDs it names in the view, then show the report.
+
+    Finding the GUIDs reads every readable segment of the view, which takes seconds for a large binary, so it
+    runs here, with progress and Cancel; ``text`` is the report.
+    """
+
+    def __init__(self, bv, query: str, options: Optional[Options] = None) -> None:
+        super().__init__(f"{MENU}: searching", True)
+        self.bv = bv
+        self.query = query
+        self.options = options or Options.from_settings(bv)
+        self.text: Optional[str] = None
+
+    def is_cancelled(self) -> bool:
+        return bool(self.cancelled)
+
+    def _set_progress(self, text: str) -> None:
+        self.progress = f"{MENU}: {text}"
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except Exception as exc:
+            adapter.log("error", f"{MENU}: search failed:\n{traceback.format_exc()}")
+            if adapter.ui_enabled():
+                adapter.show_message(MENU, f"{MENU}: search failed: {exc}\n\nThe log has the details.", error=True)
+
+    def _run(self) -> None:
+        query = self.query
+        database = current_database(self.options).database
+        results = database.search(query)
+        wanted = {guid for guid, _info in results}
+        try:
+            wanted.add(GUID.from_string(query))  # a valid GUID is searched in the view even when it has no name
+        except ParseError:
+            pass
+        occurrences = adapter.find_guid_occurrences(self.bv, wanted, database, progress=self._set_progress,
+                                                    cancelled=self.is_cancelled) if self.bv else None
+        if self.is_cancelled():
+            _notify(f"{MENU}: search cancelled", warning=True)
+            return
+        text = search_markdown(query, results, database, total=database.search_count(query),
+                               property_keys=database.search_property_keys(query), occurrences=occurrences)
+        self.text = text
+        adapter.show_report(self.bv, f"{MENU}: search", text, text)
+
+
 # --------------------------------------------------------------------------- commands
 
 
@@ -387,25 +539,34 @@ def _safe_check(check: Callable) -> Callable:
     return wrapper
 
 
-def resolve_view(bv) -> ResolveTask:
+def _start_claimed(bv, make: Callable[[], object]):
+    """Claim the view, then build and start the task (which releases the view when it ends); ``None`` and a
+    warning when the view is being changed already."""
+    if not _claim(bv):
+        _refuse_busy()
+        return None
+    try:
+        task = make()
+        task.start()  # type: ignore[attr-defined]
+    except BaseException:
+        _release(bv)
+        raise
+    return task
+
+
+def resolve_view(bv) -> Optional[ResolveTask]:
     """Command: name known GUIDs in the whole view and type the results of COM calls."""
-    task = ResolveTask(bv, f"{MENU}: {_view_title(bv)}")
-    task.start()
-    return task
+    return _start_claimed(bv, lambda: ResolveTask(bv, f"{MENU}: {_view_title(bv)}"))
 
 
-def preview_view(bv) -> ResolveTask:
+def preview_view(bv) -> Optional[ResolveTask]:
     """Command: show what "Resolve GUIDs and COM Calls" would do, without changing anything."""
-    task = ResolveTask(bv, f"{MENU}: preview of {_view_title(bv)}", preview=True)
-    task.start()
-    return task
+    return _start_claimed(bv, lambda: ResolveTask(bv, f"{MENU}: preview of {_view_title(bv)}", preview=True))
 
 
-def resolve_function(bv, func) -> ResolveTask:
+def resolve_function(bv, func) -> Optional[ResolveTask]:
     """Command: resolve the COM calls of one function (and name the GUIDs they use)."""
-    task = ResolveTask(bv, f"{MENU}: {func.name}", [func])
-    task.start()
-    return task
+    return _start_claimed(bv, lambda: ResolveTask(bv, f"{MENU}: {func.name}", [func]))
 
 
 def _inside_function_text(bv, address: int, action: str) -> Optional[str]:
@@ -430,6 +591,16 @@ def _inside_function_refusal(bv, address: int, action: str) -> Optional[str]:
 
 def define_guid_command(bv, address: int) -> Optional[str]:
     """Command: type and name the 16 bytes at the cursor as a GUID."""
+    if not _claim(bv):
+        _refuse_busy()
+        return None
+    try:
+        return _define_guid(bv, address)
+    finally:
+        _release(bv)
+
+
+def _define_guid(bv, address: int) -> Optional[str]:
     if _inside_function_refusal(bv, address, "Defining a GUID data variable") is not None:
         return None
     selection = current_database(Options.from_settings(bv))
@@ -474,6 +645,25 @@ def _text_or_none(value: object) -> Optional[str]:
 
 def name_guid_command(bv, address: int) -> Optional[str]:
     """Command: name the GUID at the cursor and save the name in the first configured extra database."""
+    if not _claim(bv):
+        _refuse_busy()
+        return None
+    try:
+        return _name_guid(bv, address)
+    finally:
+        _release(bv)
+
+
+def _exceeds_database_limits(database: GUIDDatabase, compress: bool) -> bool:
+    """True when the loader would refuse ``database`` once saved (too many names, or a file or document larger
+    than the limits), so that saving it would make every name in it disappear from later runs."""
+    limit = core_database.MAX_DOCUMENT_BYTES
+    if database.entry_count > core_database.MAX_ENTRIES or len(database.to_bytes(compress=False)) > limit:
+        return True
+    return compress and len(database.to_bytes(compress=True)) > limit
+
+
+def _name_guid(bv, address: int) -> Optional[str]:
     guid = adapter.read_guid(bv, address)
     if guid is None:
         _notify(f"16 bytes cannot be read at {address:#x}", warning=True)
@@ -495,15 +685,20 @@ def name_guid_command(bv, address: int) -> Optional[str]:
     if path is None:
         return None
     try:
-        database = GUIDDatabase.load(path) if os.path.exists(path) else GUIDDatabase(source=USER_DATABASE_SOURCE)
+        database = storage.load_database(path) if os.path.exists(path) else GUIDDatabase(source=USER_DATABASE_SOURCE)
     except (OSError, ParseError) as exc:
         return _notify(f"Not saved: {path} is not a GUID database the plugin can extend ({exc}); it was left "
                        "unchanged.", error=True)
     database.add(guid, info, first=True)
+    compress = path.lower().endswith(".gz")
+    if _exceeds_database_limits(database, compress):
+        return _notify(f"Not saved: {path} would exceed the GUID database limits; it was left unchanged.", error=True)
     try:
-        database.save(path)
+        storage.save_database(database, path, compress=compress)
     except OSError as exc:
-        return _notify(f"Not saved: {path} could not be written ({exc})", error=True)
+        return _notify(f"Not saved: {path} could not be written ({exc}) (an unfinished .tmp-*.part file may remain "
+                       "next to it)", error=True)
+    _forget_extra_database(path)
     text = f"Saved {guid} as {info.symbol} in {path}."
     risk = _inside_function_text(bv, address, "Defining a GUID data variable")
     if risk is not None and not (adapter.ui_enabled() and adapter.ask_yes_no(
@@ -517,9 +712,19 @@ def name_guid_command(bv, address: int) -> Optional[str]:
     return _notify(text)
 
 
-def define_interfaces_command(bv) -> str:
-    """Command: define the common interface types that the view lacks."""
-    defined, present, failed = adapter.define_interfaces(bv, COMMON_INTERFACES)
+def _start(task: _CommandTask) -> _CommandTask:
+    task.start()
+    return task
+
+
+def define_interfaces_command(bv) -> _CommandTask:
+    """Command: define the common interface types that the view lacks (in the background: the first use parses
+    the bundled interface catalog, and Binary Ninja parses the C definitions)."""
+    return _start(_CommandTask(bv, "defining interface types", _define_interfaces))
+
+
+def _define_interfaces(task: _CommandTask) -> str:
+    defined, present, failed = adapter.define_interfaces(task.bv, COMMON_INTERFACES)
     text = f"defined: {', '.join(defined) or 'none'}; already present: {', '.join(present) or 'none'}"
     if failed:
         text += f"; failed: {', '.join(failed)}"
@@ -545,16 +750,21 @@ def _interface_for_query(query: str) -> Tuple[Optional[str], List[str]]:
     return None, similar[:10]
 
 
-def define_interface_command(bv) -> Optional[str]:
-    """Command: define one interface type (by name or IID) with its vtable."""
+def define_interface_command(bv) -> Optional[_CommandTask]:
+    """Command: define one interface type (by name or IID) with its vtable (asked here, defined in the
+    background)."""
     query = adapter.ask_text("Interface name (IWbemServices) or IID", f"{MENU}: define interface type")
     if query is None:
         return None
+    return _start(_CommandTask(bv, "defining an interface type", functools.partial(_define_interface, query)))
+
+
+def _define_interface(query: str, task: _CommandTask) -> str:
     name, similar = _interface_for_query(query)
     if name is None:
         hint = f" Similar names: {', '.join(similar)}." if similar else ""
         return _notify(f"No interface named {query} is bundled.{hint}", warning=True)
-    defined, present, failed = adapter.define_interfaces(bv, [name])
+    defined, present, failed = adapter.define_interfaces(task.bv, [name])
     if failed:
         return _notify(f"{name} could not be defined: {failed[0]}", error=True)
     vtable = KNOWN_VTABLES[name]
@@ -563,27 +773,27 @@ def define_interface_command(bv) -> Optional[str]:
     return _notify(f"Defined {name} with its {len(vtable.methods)} methods.")
 
 
-def search_command(bv) -> Optional[str]:
-    """Command: look a GUID, a name or part of a name up in the database (and find the GUIDs in the view)."""
+def search_command(bv) -> Optional[SearchTask]:
+    """Command: look a GUID, a name or part of a name up in the database (and find the GUIDs in the view).
+
+    The query is asked here; the search and the scan of the view run in a :class:`SearchTask`.
+    """
     query = adapter.ask_text("GUID, name or part of a name", f"{MENU}: search")
     if query is None:
         return None
-    database = current_database(Options.from_settings(bv)).database
-    results = database.search(query)
-    wanted = {guid for guid, _info in results}
-    try:
-        wanted.add(GUID.from_string(query))  # a valid GUID is searched in the view even when it has no name
-    except ParseError:
-        pass
-    occurrences = adapter.find_guid_occurrences(bv, wanted, database) if bv else None
-    text = search_markdown(query, results, database, total=database.search_count(query),
-                           property_keys=database.search_property_keys(query), occurrences=occurrences)
-    adapter.show_report(bv, f"{MENU}: search", text, text)
-    return text
+    task = SearchTask(bv, query, Options.from_settings(bv))
+    task.start()
+    return task
 
 
-def database_command(bv) -> str:
-    """Command: summarise the bundled and configured databases."""
+def database_command(bv) -> _CommandTask:
+    """Command: summarise the bundled and configured databases (in the background: the first use parses the
+    bundled catalogs)."""
+    return _start(_CommandTask(bv, "database summary", _database_summary))
+
+
+def _database_summary(task: _CommandTask) -> str:
+    bv = task.bv
     selection = current_database(Options.from_settings(bv))
     details = [f"Interfaces with vtables: {len(KNOWN_VTABLES)}", f"APIs with argument roles: {len(API_SPECS)}"]
     for what, error in (("interface database", KNOWN_VTABLES.error), ("API database", API_SPECS.error)):
@@ -594,14 +804,24 @@ def database_command(bv) -> str:
     return text
 
 
-def remove_command(bv) -> Optional[str]:
-    """Command: remove the symbols, data variables, comments, variable types and tags the plugin created."""
+def remove_command(bv) -> Optional[_CommandTask]:
+    """Command: remove the symbols, data variables, comments, variable types and tags the plugin created.
+
+    The question is asked here; the removal runs in the background and can be cancelled (it is one undo step,
+    so a cancelled removal changes nothing).
+    """
     if adapter.ui_enabled() and not adapter.ask_yes_no(
             MENU, "Remove every symbol, data variable, comment, variable name and type and tag that COM GUID Resolver "
                   "created in this view? Names and types you set yourself are kept, and so are the interface types "
                   "it defined (other annotations may use them). This is one undo step."):
         return None
-    summary = adapter.remove_annotations(bv)
+    return _start_claimed(bv, lambda: _CommandTask(bv, "removing annotations", _remove, release=True))
+
+
+def _remove(task: _CommandTask) -> str:
+    summary = adapter.remove_annotations(task.bv, cancelled=task.is_cancelled)
+    if summary.cancelled:
+        return _notify(f"Remove {MENU} Annotations: cancelled; nothing was changed.", warning=True)
     return _notify(f"COM GUID Resolver annotations: {summary.as_text()}.")
 
 

@@ -1,5 +1,7 @@
 """The generated interface catalog: loading, flattening, method outputs and C rendering of catalog types."""
 
+import threading
+
 import pytest
 
 from com_guid.core.errors import ParseError
@@ -186,3 +188,88 @@ def test_interface_and_referenced_names_with_a_catalog():
 def test_common_interfaces_are_bundled():
     assert all(name in KNOWN_VTABLES for name in COMMON_INTERFACES)
     assert isinstance(KNOWN_VTABLES["IShellItem"], InterfaceVTable)
+
+
+# --------------------------------------------------------------------------- malformed entries and concurrent first use
+
+
+def test_a_parameter_that_is_an_object_is_a_parse_error():
+    cat = catalog(interfaces=[["IFoo", "", "", [["M", "HRESULT", [{"a": 1}]]]]])
+    assert "interface entry 0" in cat.error and "IFoo" not in cat
+    assert cat["IUnknown"] is HANDWRITTEN_VTABLES["IUnknown"]
+    for bad in ([["IFoo", "", "", [["M", "HRESULT", [["int32_t", "a"]]]]]],  # two items instead of three
+                [["IFoo", "", "", [["M", "HRESULT", ["int32_t a"]]]]],
+                [{"IFoo": 1, "b": 2, "c": 3, "d": 4}]):
+        broken = catalog(interfaces=bad)
+        assert broken.error.startswith("interface entry 0") and broken["IDispatch"] is HANDWRITTEN_VTABLES["IDispatch"]
+
+
+SLOW_IID = GUID.from_string("33333333-4444-4555-8666-777777777777")
+
+
+class _SlowVTable:
+    """A stand-in vtable whose IID blocks the first time it is read, inside the catalog's first load."""
+
+    name = "ISlow"
+
+    def __init__(self, entered, release):
+        self.entered, self.release, self.reads = entered, release, 0
+
+    @property
+    def iid(self):
+        self.reads += 1
+        if self.reads == 1:
+            self.entered.set()
+            assert self.release.wait(10)
+        return SLOW_IID
+
+
+def test_a_concurrent_first_use_sees_a_complete_catalog():
+    entered, release = threading.Event(), threading.Event()
+    cat = InterfaceCatalog.from_document(document(), overrides={"ISlow": _SlowVTable(entered, release)})
+    results, errors = {}, []
+
+    def look_up(key, iid):
+        try:
+            results[key] = cat.name_for_iid(iid)
+        except Exception as exc:  # AttributeError on a half-published catalog
+            errors.append(exc)
+
+    first = threading.Thread(target=look_up, args=("first", GUID.from_string(IFOO)))
+    first.start()
+    assert entered.wait(10)  # the first thread is inside the load, after the document was parsed
+    second = threading.Thread(target=look_up, args=("second", SLOW_IID))
+    second.start()
+    second.join(0.2)
+    assert errors == [] and "second" not in results  # it waits for the load instead of reading a half catalog
+    release.set()
+    first.join(10)
+    second.join(10)
+    assert errors == [] and results == {"first": "IFoo", "second": "ISlow"}
+    assert cat.error is None and "IFoo" in cat
+
+
+def test_many_threads_load_the_catalog_once():
+    loads = []
+
+    def loader():
+        loads.append(1)
+        return document()
+
+    cat = InterfaceCatalog(loader)
+    start = threading.Barrier(8)
+    results, errors = [], []
+
+    def use():
+        start.wait(10)
+        try:
+            results.append((cat.name_for_iid(GUID.from_string(IBAR)), "IFoo" in cat, len(cat.types)))
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=use) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert errors == [] and loads == [1] and results == [("IBar", True, 6)] * 8

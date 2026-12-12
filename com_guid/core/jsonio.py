@@ -1,21 +1,21 @@
-"""Size-capped reading and deterministic writing of (optionally gzip-compressed) JSON documents.
+"""Size-capped decoding and deterministic encoding of (optionally gzip-compressed) JSON documents.
 
 Inputs may come from users (extra GUID databases), so decoding is strict and
-bounded: the file size, the inflated size and the number of gzip members are
-capped, integers may not be longer than :data:`MAX_INT_DIGITS` digits, floats,
-``NaN``/``Infinity`` and duplicate object keys are rejected, and excessive
-nesting is reported as :class:`~.errors.ParseError` instead of
-``RecursionError``.
+bounded: the inflated size and the number of gzip members are capped,
+integers may not be longer than :data:`MAX_INT_DIGITS` digits, floats,
+``NaN``/``Infinity`` and duplicate object keys are rejected, the number of JSON
+values can be capped before anything is decoded, and excessive nesting is
+reported as :class:`~.errors.ParseError` instead of ``RecursionError``.
+This module works on bytes only: user files are read (with a size cap) and
+written by the plugin's ``storage`` module.
 """
 
 from __future__ import annotations
 
 import gzip
 import json
-import os
-import tempfile
 import zlib
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .errors import ParseError
 
@@ -26,25 +26,11 @@ __all__ = [
     "decode_json",
     "decompress_capped",
     "encode_json",
-    "read_file_capped",
-    "write_file_atomic",
 ]
 
 GZIP_MAGIC = b"\x1f\x8b"
 MAX_GZIP_MEMBERS = 64
 MAX_INT_DIGITS = 32
-
-
-def read_file_capped(path: "os.PathLike[str] | str", limit: int) -> bytes:
-    """The contents of ``path``; :class:`ParseError` if it is larger than ``limit`` bytes.
-
-    ``OSError`` (missing file, no permission) is passed through unchanged.
-    """
-    with open(path, "rb") as handle:
-        blob = handle.read(limit + 1)
-    if len(blob) > limit:
-        raise ParseError(f"{os.fspath(path)} is larger than {limit} bytes")
-    return blob
 
 
 def decompress_capped(blob: bytes, limit: int) -> bytes:
@@ -101,10 +87,14 @@ def _unique_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     return result
 
 
-def decode_json(blob: object, *, max_bytes: int, what: str = "document") -> Any:
+def decode_json(blob: object, *, max_bytes: int, what: str = "document", max_values: Optional[int] = None) -> Any:
     """Decode a JSON document that may be gzip-compressed (detected by its magic bytes).
 
-    ``max_bytes`` caps both the input and the inflated size.
+    ``max_bytes`` caps both the input and the inflated size.  ``max_values``
+    (``None``: no cap) bounds the number of ``,``, ``[`` and ``{`` bytes of the
+    inflated document, an upper bound of the number of JSON values it can
+    create, so that a small file cannot make the decoder build millions of
+    objects; it is checked before anything is decoded.
     """
     if not isinstance(blob, (bytes, bytearray, memoryview)):
         raise ParseError(f"{what} must be bytes, not {type(blob).__name__}")
@@ -113,6 +103,8 @@ def decode_json(blob: object, *, max_bytes: int, what: str = "document") -> Any:
         raise ParseError(f"{what} is larger than {max_bytes} bytes")
     if data[:2] == GZIP_MAGIC:
         data = decompress_capped(data, max_bytes)
+    if max_values is not None and data.count(b",") + data.count(b"[") + data.count(b"{") > max_values:
+        raise ParseError(f"{what} holds more JSON values than its size limits allow")
     try:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
@@ -136,22 +128,3 @@ def encode_json(document: Any, *, compress: bool) -> bytes:
     text = json.dumps(document, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
     data = text.encode("ascii") + b"\n"
     return gzip.compress(data, compresslevel=9, mtime=0) if compress else data
-
-
-def write_file_atomic(path: "os.PathLike[str] | str", data: bytes) -> None:
-    """Write ``data`` to a temporary file next to ``path`` and rename it into place."""
-    target = os.fspath(path)
-    directory = os.path.dirname(os.path.abspath(target))
-    handle, temporary = tempfile.mkstemp(prefix=".tmp-", suffix=".part", dir=directory)
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise

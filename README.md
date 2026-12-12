@@ -190,11 +190,11 @@ view lacks a type such as `RECT`, `WIN32_FIND_DATAW`, `VARIANT` or an enum,
 its definition (struct, union, packing, enum size) is added from the same
 metadata. Seven of the interfaces (`IUnknown`, `IDispatch`, `IClassFactory`,
 `IWbemLocator`, `IWbemServices`, `ITaskService`, `IBackgroundCopyManager`) are
-written out by hand with the Windows SDK spellings (`REFIID`, `BSTR`,
-`LPCWSTR`); their method order, parameter names and parameter sizes are
-compared with win32metadata by the tests, and every generated interface is
-rendered and parsed by the test suite. They are defined as C structures, for
-example:
+written out by hand with the type names of the Windows API documentation
+(`REFIID`, `BSTR`, `LPCWSTR`); their method order, parameter names and
+parameter sizes are compared with win32metadata by the tests, and every
+generated interface is rendered and parsed by the test suite. They are
+defined as C structures, for example:
 
 ```c
 struct IWbemLocator
@@ -233,9 +233,16 @@ or a function where noted:
 | Name GUID Here... | Address context menu: give the GUID a name of your own (IID, CLSID, LIBID or other GUID). It is saved in the first file of `databasePaths`; when there is none, the plugin asks for a file and adds it to the setting. The GUID is then defined like *Define GUID Here*; inside a function it asks first, and when it is not defined the message says why. |
 | Define Common Interface Types | Define `IUnknown`, `IDispatch`, `IClassFactory`, the WMI, Task Scheduler, BITS and shell interfaces that runs typically hand out. |
 | Define Interface Type... | Define any bundled interface, by name (`IShellLinkW`) or IID; suggests similar names when there is no exact match. |
-| Search GUID Database... | Look up a GUID (any of the text forms below) or a part of a name; the report also lists matching property keys and where each GUID occurs in the current view, and says when only the first 100 results are shown. A valid GUID that the database does not know is still searched for in the view. |
+| Search GUID Database... | Look up a GUID (any of the text forms below) or a part of a name; the report also lists matching property keys and where each GUID occurs in the current view, and says when only the first 100 results are shown. A valid GUID that the database does not know is still searched for in the view. The search of the view runs as a cancellable background task. |
 | Show GUID Database Summary | Sources and sizes of the bundled and configured databases, including configured files that could not be loaded and why. |
-| Remove COM GUID Resolver Annotations | Remove everything earlier runs wrote: the plugin's symbols and data variables, `[com-guid]` comment lines (other comment text is kept), the variables it typed or renamed, and the `COM call` tags. The interface and helper types it defined stay, since other annotations may use them, and so do the prototypes it gave an exported `DllGetClassObject`/`DllCanUnloadNow`. Asks first; one undo step. |
+| Remove COM GUID Resolver Annotations | Remove everything earlier runs wrote: the plugin's symbols and data variables, `[com-guid]` comment lines (other comment text is kept), the variables it typed or renamed, and the `COM call` tags. The interface and helper types it defined stay, since other annotations may use them, and so do the prototypes it gave an exported `DllGetClassObject`/`DllCanUnloadNow`. Asks first, then runs as a cancellable background task; one undo step, so a cancelled removal changes nothing. |
+
+*Define Common Interface Types*, *Define Interface Type...* and *Show GUID
+Database Summary* also run in the background (the first use parses the bundled
+interface catalog). While a run, a removal, *Define GUID Here* or *Name GUID
+Here...* is changing a view, another of them on the same view is refused with
+a message, so that their records of what the plugin wrote do not overwrite
+each other.
 
 **Where results appear.** Runs open a Markdown report (setting `showReport`)
 whose addresses are links: a click navigates to the GUID or the call. The
@@ -251,24 +258,24 @@ any letter case.
 
 Group *COM GUID Resolver* (`com_guid.*`):
 
-| Key | Default | Meaning |
-|---|---|---|
-| `alignment` | 4 | Address alignment of the GUID search: 1, 2, 4, 8 or 16 (a list in the Settings UI). |
-| `nameGuids` | true | Type and name the GUIDs. |
-| `commentGuids` | false | Also comment every GUID with its text and all its names. |
-| `scanStrings` | true | Find GUIDs written as text in strings and comment the strings with known ones. |
-| `resolveCalls` | true | Analyse the COM calls in whole-view runs (the per-function command always does). |
-| `followInterfaceMethods` | true | Also resolve the methods of the interfaces found (`ConnectServer`, `ExecQuery` ...). |
-| `resolveWrappers` | true | Analyse the callers of functions that forward their parameters to COM calls. |
-| `commentCalls` | true | Comment the analysed calls. |
-| `tagCalls` | true | Tag the analysed calls with a `COM call` tag. |
-| `typeVariables` | true | Type the out-pointer variables. |
-| `renameVariables` | true | Rename them after the interface, and name GUID stack variables, `MULTI_QI` arrays and wrapper parameters; off: types only. |
-| `fallbackIUnknown` | true | Use `IUnknown*` for interfaces without a type. |
-| `nameUnknownGuids` | true | Name GUID arguments that the database does not know. |
-| `reportCandidates` | false | List unknown GUID-like values (see below) in the report. |
-| `showReport` | true | Show the Markdown report after a run. |
-| `databasePaths` | empty | Extra GUID database files; their names win over the bundled ones. |
+| Key | Title | Default | Meaning |
+|---|---|---|---|
+| `alignment` | GUID alignment | 4 | Address alignment of the GUID search: 1, 2, 4, 8 or 16 (a list in the Settings UI). |
+| `nameGuids` | Name and type GUIDs | true | Type and name the GUIDs. |
+| `commentGuids` | Comment GUIDs | false | Also comment every GUID with its text and all its names. |
+| `scanStrings` | Find GUIDs in strings | true | Find GUIDs written as text in strings and comment the strings with known ones. |
+| `resolveCalls` | Resolve COM calls | true | Analyse the COM calls in whole-view runs (the per-function command always does). |
+| `followInterfaceMethods` | Follow interface methods | true | Also resolve the methods of the interfaces found (`ConnectServer`, `ExecQuery` ...). |
+| `resolveWrappers` | Resolve wrapper functions | true | Analyse the callers of functions that forward their parameters to COM calls. |
+| `commentCalls` | Comment COM calls | true | Comment the analysed calls. |
+| `tagCalls` | Tag COM calls | true | Tag the analysed calls with a `COM call` tag. |
+| `typeVariables` | Type interface pointers | true | Type the out-pointer variables. |
+| `renameVariables` | Rename interface pointers | true | Rename them after the interface, and name GUID stack variables, `MULTI_QI` arrays and wrapper parameters; off: types only. |
+| `fallbackIUnknown` | IUnknown for other interfaces | true | Use `IUnknown*` for interfaces without a type. |
+| `nameUnknownGuids` | Name unknown GUID arguments | true | Name GUID arguments that the database does not know. |
+| `reportCandidates` | Report unknown GUID-like values | false | List unknown GUID-like values (see below) in the report. |
+| `showReport` | Show report | true | Show the Markdown report after a run. |
+| `databasePaths` | Extra GUID databases | empty | Extra GUID database files; their names win over the bundled ones. |
 
 With `reportCandidates`, the report also lists values in non-executable
 segments that look like GUIDs (RFC 4122 variant bits with version 1 to 5 and
@@ -369,6 +376,53 @@ Add the file to `databasePaths` to use it.
 
 The plugin makes no network connections and collects no telemetry.
 
+## Prior art
+
+Naming COM GUIDs and typing the interface pointers of COM calls is
+established work, and this plugin is a modest, independent helper that
+builds on what the projects below showed and shared. With sincere thanks to
+their authors:
+
+- Binary Ninja itself (Vector 35 Inc.): since version 4.0 its Windows type
+  libraries map COM GUIDs to their interfaces, GUIDs are displayed with the
+  name of their interface, and *Import Type by GUID* imports the type that
+  belongs to a GUID; see
+  [Enhancing COM Reverse Engineering in Binary Ninja 4.0](https://binary.ninja/2024/02/12/enhancing-com-reverse-engineering.html).
+- [COMpanion](https://github.com/Vector35/COMpanion) by Vector 35 Inc. (MIT),
+  the Binary Ninja plugin for COM reverse engineering introduced alongside
+  those features: it finds known COM GUIDs in data sections, types and names
+  them, and types the variables of calls such as `CoCreateInstance` and
+  `CoGetClassObject`. Much of what this plugin does overlaps with it, and it
+  is well worth trying.
+- The COM Helper plugin by Hex-Rays, distributed with IDA (commercial), which
+  names GUIDs from the registry or its `clsid.cfg` list and imports the
+  matching vtable types; see
+  [Igor's Tip of the Week #93](https://hex-rays.com/blog/igors-tip-of-the-week-93-com-reverse-engineering-and-com-helper).
+- [ComIDA](https://github.com/airbus-cert/comida) by Airbus CERT
+  (Apache-2.0), an IDA plugin that finds references to known COM GUIDs and
+  infers the interface types of `CoCreateInstance`, `CoGetCallContext` and
+  `QueryInterface` calls in the decompiler.
+- [COM-Code-Helper](https://github.com/fboldewin/COM-Code-Helper) by Frank
+  Boldewin (IDAPython scripts; the repository states no license), whose
+  `ClassAndInterfaceToNames` names class and interface GUIDs and creates their
+  structures, and whose second script creates vtable structures derived from
+  the Microsoft SDK.
+- [Ghidra](https://github.com/NationalSecurityAgency/ghidra) by the National
+  Security Agency (Apache-2.0), which has GUID data types and lists of known
+  GUIDs to name them.
+- [win32metadata](https://github.com/microsoft/win32metadata) by Microsoft
+  (MIT), the source of the generated GUID names, interface definitions and
+  API descriptions this plugin bundles; this plugin would not exist in its
+  present form without it (see *License* below).
+
+No code from these projects is used; this implementation follows the public
+COM and Windows API documentation of Microsoft, and its data generator reads
+the metadata file as the ECMA-335 standard describes. COM GUID Resolver is
+not affiliated with or endorsed by Vector 35, Hex-Rays, Airbus, Frank
+Boldewin, the National Security Agency or Microsoft. Where one of these tools
+already serves you well, there is no need to change; this plugin covers part
+of the same ground in its own way.
+
 ## Development
 
 ```
@@ -376,24 +430,39 @@ python -m pytest tests/ -v
 ```
 
 Requires only `pytest` (Python 3.10 to 3.13; the core is standard library
-only). `com_guid/core/` holds all logic and does not import `binaryninja`;
-`bn_adapter.py` converts between Binary Ninja objects and core values;
-`plugin.py` registers the commands and settings.
+only). `com_guid/core/` holds all logic, does not import `binaryninja` and
+reads no files except its own bundled data; `storage.py` reads and writes the
+GUID database files you configure; `bn_adapter.py` converts between Binary
+Ninja objects and core values; `plugin.py` registers the commands and
+settings.
 
 To regenerate the data files (and the win32metadata snapshots the tests use):
 
 ```
 python tools/gen_guid_db.py Windows.Win32.winmd com_guid/data/guids.json.gz \
     --interfaces com_guid/data/interfaces.json.gz --apis-db com_guid/data/apis.json.gz \
-    --vtables tests/data/win32metadata_vtables.json --apis tests/data/win32metadata_apis.json
+    --vtables tests/data/win32metadata_vtables.json --apis tests/data/win32metadata_apis.json.gz
 ```
 
-With `COM_GUID_WINMD` set to the path of `Windows.Win32.winmd`, the test
-suite also regenerates the three files and compares them with the shipped
-ones.
+Environment variables for optional tests:
+
+| Variable | Effect |
+|---|---|
+| `COM_GUID_WINMD` | Path of `Windows.Win32.winmd`: the test suite also regenerates the three data files and both snapshots and compares them with the shipped ones. |
+| `COM_GUID_REAL_REGISTRY` | `1`: run `tools/registry_db.py` against this machine's registry (Windows only). |
+| `BN_PYTHON_API` | Directory that contains Binary Ninja's `binaryninja/` Python package, for `tests/test_bn_api_conformance.py`; without it the usual installation directories are tried, and the test is skipped when none is found. |
 
 ## License
 
-MIT, Copyright (c) 2026 Kazuma Matsumoto; see `LICENSE`. The bundled GUID data is used under the MIT license of
-win32metadata as redistributed by Microsoft; see
-`com_guid/data/LICENSE-win32metadata.txt`.
+Third-party data: the bundled GUID, interface and API data
+(`com_guid/data/guids.json.gz`, `interfaces.json.gz`, `apis.json.gz`) and the
+two test snapshots in `tests/data/` were generated from Microsoft's
+win32metadata (`Windows.Win32.winmd` as published in the `windows-bindgen`
+crate under MIT OR Apache-2.0) and are used under the MIT license, Copyright
+(c) Microsoft Corporation. The notice is in
+`com_guid/data/LICENSE-win32metadata.txt`; sources, checksums and how the
+files were made are in `com_guid/data/PROVENANCE.md` and
+`tests/data/PROVENANCE.md`. `com_guid/data/supplement.json` was compiled for
+this project and is covered by its license.
+
+MIT, see [LICENSE](LICENSE).

@@ -932,3 +932,154 @@ def test_the_writes_of_a_call_are_computed_once_per_analysis(database, monkeypat
     call_indexes = [instr.instr_index for instr in function.mlil.instructions
                     if instr.operation == bn.MediumLevelILOperation.MLIL_CALL]
     assert sorted(seen) == call_indexes[:-1]  # each preceding call once, although later sites scanned it again
+
+
+# --------------------------------------------------------------------------- remediation regressions
+
+
+def _forwarder(sample, f, rclsid, riid, ppv, operation=bn.MediumLevelILOperation.MLIL_CALL):
+    return [cs.call(f.start, imp(sample, "CoCreateInstance"), [cs.var(rclsid), cs.const(0), cs.const(1),
+                                                               cs.var(riid), cs.var(ppv)], operation=operation)], [
+        (sample.iat["CoCreateInstance"], f.start)]
+
+
+def _wrapper_caller(sample, target, clsid_first=True):
+    def build(f):
+        out = f.add_var("var_18")
+        guids = [g(sample, cs.CLSID_WBEMLOCATOR), g(sample, cs.IID_IWBEMLOCATOR), cs.address_of(out)]
+        if not clsid_first:
+            guids.reverse()
+        return [cs.call(f.start + 4, cs.const_ptr(target.start), guids)], [(target.start, f.start + 4)]
+    return build
+
+
+def test_a_wrapper_with_a_name_longer_than_a_spec_name_does_not_abort_the_run(database):
+    sample = Sample(guids=(cs.CLSID_WBEMLOCATOR, cs.IID_IWBEMLOCATOR), imports=("CoCreateInstance",))
+    long_name = "CComPtrBase<" + "X" * 600 + ">::CoCreateInstance"
+    helper = sample.function(long_name, lambda f, a, b, c: _forwarder(sample, f, a, b, c),
+                             params=("arg1", "arg2", "arg3"))
+    user = sample.function("main", _wrapper_caller(sample, helper))
+    result = run(sample.bv, database)  # raised ValueError("bad API name ...") before
+    wrapped = [c.call for c in result.calls if c.call.spec.wraps == "CoCreateInstance"]
+    assert len(wrapped) == 1 and wrapped[0].site.address == user.start + 4
+    assert len(wrapped[0].spec.name) <= 512 and wrapped[0].spec.name.endswith(f"@{helper.start:x}")
+    assert var_types(user) == {"pWbemLocator": "IWbemLocator*"}
+
+
+def test_an_import_thunk_named_after_its_api_is_not_a_wrapper_of_it(database):
+    sample = Sample(guids=(cs.CLSID_WBEMLOCATOR, cs.IID_IWBEMLOCATOR), imports=("CoCreateInstance",))
+    thunk = sample.bv.add_function(TEXT + 0xF00, TEXT + 0xF08, name="CoCreateInstance", is_thunk=True)
+    params = [thunk.add_param(p) for p in ("arg1", "arg2", "arg3")]
+    instructions, refs = _forwarder(sample, thunk, *params, operation=bn.MediumLevelILOperation.MLIL_TAILCALL)
+    thunk.set_instructions(instructions)
+    for target, address in refs:
+        sample.bv.add_code_ref(target, thunk, address)
+    user = sample.function("main", _wrapper_caller(sample, thunk))
+    result = run(sample.bv, database)
+    mine = [c.call for c in result.calls if c.call.site.address == user.start + 4]
+    assert len(mine) == 1 and mine[0].spec.wraps is None and mine[0].spec.name == "CoCreateInstance"
+    assert "wraps" not in user.comments[user.start + 4]
+    assert not any("forwards its parameters" in note for note in result.notes)
+
+
+def test_a_jump_thunk_to_a_wrapper_is_a_wrapper_too(database):
+    sample = Sample(guids=(cs.CLSID_WBEMLOCATOR, cs.IID_IWBEMLOCATOR), imports=("CoCreateInstance",))
+    helper = sample.function("CreateObject", lambda f, a, b, c: _forwarder(sample, f, a, b, c),
+                             params=("arg1", "arg2", "arg3"))
+    thunk = sample.bv.add_function(TEXT + 0xF00, TEXT + 0xF08, name="j_CreateObject", is_thunk=True)
+    params = [thunk.add_param(p) for p in ("arg1", "arg2", "arg3")]  # an incremental-linking jump stub
+    thunk.set_instructions([cs.call(thunk.start, cs.const_ptr(helper.start), [cs.var(p) for p in params],
+                                    operation=bn.MediumLevelILOperation.MLIL_TAILCALL)])
+    sample.bv.add_code_ref(helper.start, thunk, thunk.start)
+    user = sample.function("main", _wrapper_caller(sample, thunk))
+    result = run(sample.bv, database)
+    mine = [c.call for c in result.calls if c.call.site.address == user.start + 4]
+    assert len(mine) == 1 and mine[0].spec.name == "j_CreateObject" and mine[0].spec.wraps == "CreateObject"
+    assert mine[0].clsid.guid == cs.CLSID_WBEMLOCATOR and mine[0].iid.guid == cs.IID_IWBEMLOCATOR
+    assert var_types(user) == {"pWbemLocator": "IWbemLocator*"}
+
+
+def test_two_wrappers_with_one_name_keep_their_own_parameter_positions(database):
+    sample = Sample(guids=(cs.CLSID_WBEMLOCATOR, cs.IID_IWBEMLOCATOR), imports=("CoCreateInstance",))
+    first = sample.function("CreateObject", lambda f, a, b, c: _forwarder(sample, f, a, b, c),
+                            params=("arg1", "arg2", "arg3"))
+    second = sample.function("CreateObject", lambda f, c, b, a: _forwarder(sample, f, a, b, c),
+                             params=("arg1", "arg2", "arg3"))  # the same roles in reverse order
+    one = sample.function("one", _wrapper_caller(sample, first))
+    two = sample.function("two", _wrapper_caller(sample, second, clsid_first=False))
+    result = run(sample.bv, database)
+    by_site = {c.call.site.address: c.call for c in result.calls}
+    for user in (one, two):
+        call = by_site[user.start + 4]
+        assert call.spec.wraps == "CoCreateInstance"
+        assert call.clsid.guid == cs.CLSID_WBEMLOCATOR and call.iid.guid == cs.IID_IWBEMLOCATOR
+        assert var_types(user) == {"pWbemLocator": "IWbemLocator*"}
+    assert by_site[one.start + 4].spec.name != by_site[two.start + 4].spec.name
+
+
+def test_a_scan_stopped_by_the_match_limit_retires_nothing(monkeypatch):
+    import dataclasses
+
+    bv = cs.build_view()
+    run(bv, load_bundled())
+    tail = cs.guid_address(cs.IID_IUNKNOWN)
+    assert bv.user_symbols[tail].name == "IID_IUnknown"  # named by the scan alone
+    limited = load_bundled()
+    first = limited.find_known(bv.read(cs.RDATA, 16), base=cs.RDATA)[0]
+    shifted = dataclasses.replace(first, address=first.address + 4)  # overlaps it: dropped after the scan
+
+    def find_known(self, data, *, alignment=4, base=0, max_results=None):
+        return [first, shifted]
+
+    monkeypatch.setattr(type(limited), "find_known", find_known)
+    monkeypatch.setattr(adapter, "MAX_MATCHES", 2)
+    result = run(bv, limited)
+    assert len(result.matches) == 1  # fewer than the limit, yet the scan stopped early
+    assert tail in bv.user_symbols and bv.user_symbols[tail].name == "IID_IUnknown"
+    assert result.summary.stale_removed == 0
+
+
+def test_zero_filled_chunks_are_not_searched(database, monkeypatch):
+    sample = Sample(guids=(cs.CLSID_WBEMLOCATOR, cs.IID_IWBEMLOCATOR))
+    searched = []
+
+    class Spy:
+        def find_known(self, data, **kwargs):
+            searched.append(len(data))
+            return database.find_known(data, **kwargs)
+
+    matches = adapter.find_known_guids(sample.bv, Spy(), ranges=[(BASE, TEXT), (RDATA, IDATA)])
+    assert [m.guid for m in matches] == [cs.CLSID_WBEMLOCATOR, cs.IID_IWBEMLOCATOR]
+    assert searched == [IDATA - RDATA]  # the all-zero first segment is skipped
+    windows = []
+    real_iter_guids = adapter.iter_guids
+
+    def iter_guids(data, **kwargs):
+        windows.append(len(data))
+        return real_iter_guids(data, **kwargs)
+
+    monkeypatch.setattr(adapter, "iter_guids", iter_guids)
+    adapter.find_candidates(sample.bv, database)
+    assert len(windows) == 1  # only the non-executable region that holds bytes
+
+
+def test_strings_are_listed_in_cancellable_windows(database, monkeypatch):
+    texts = [("{4590F811-1D3A-11D0-891F-00AA004B2E24}", False), ("{DC12A687-737F-11CF-884D-00AA004B2E24}", True)]
+    sample = Sample(strings=texts)
+    expected = adapter.find_string_guids(sample.bv, database)
+    assert [s.guid for s in expected] == [cs.CLSID_WBEMLOCATOR, cs.IID_IWBEMLOCATOR]
+    asked = []
+    real = sample.bv.get_strings
+
+    def get_strings(start=None, length=None):
+        asked.append((start, length))
+        return real(start, length)
+
+    monkeypatch.setattr(sample.bv, "get_strings", get_strings)
+    monkeypatch.setattr(adapter, "STRING_WINDOW", 0x80)
+    found = adapter.find_string_guids(sample.bv, database)
+    assert [(s.address, s.guid) for s in found] == [(s.address, s.guid) for s in expected]  # each string once
+    assert asked and all(start is not None and length is not None for start, length in asked)
+    asked.clear()
+    assert adapter.find_string_guids(sample.bv, database, cancelled=lambda: len(asked) >= 1) == []
+    assert len(asked) == 1  # cancellation is polled between windows

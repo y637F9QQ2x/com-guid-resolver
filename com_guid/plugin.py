@@ -237,12 +237,15 @@ class Options:
 # --------------------------------------------------------------------------- database
 
 
+_NO_BUNDLED_DATABASE = "none (bundled database unavailable)"
+
+
 def _bundled_database() -> GUIDDatabase:
     try:
         return load_bundled()
     except (OSError, ParseError) as exc:  # a broken installation: keep the plugin usable with extra files
         adapter.log("error", f"the bundled GUID database could not be loaded: {exc}")
-        return GUIDDatabase(source="none (bundled database unavailable)")
+        return GUIDDatabase(source=_NO_BUNDLED_DATABASE)
 
 
 class DatabaseSelection(NamedTuple):
@@ -251,6 +254,12 @@ class DatabaseSelection(NamedTuple):
     database: GUIDDatabase
     loaded: List[str]
     skipped: List[Tuple[str, str]]
+
+    @property
+    def complete(self) -> bool:
+        """False when the bundled database or a configured extra file could not be loaded: names that came from
+        the missing data must then not be retired or replaced (merging keeps the bundled database's source)."""
+        return not self.skipped and self.database.source != _NO_BUNDLED_DATABASE
 
 
 # Extra databases parsed in this process: path -> (st_mtime_ns, st_size, database).  Parsing one can take seconds
@@ -288,7 +297,7 @@ def current_database(options: Optional[Options] = None) -> DatabaseSelection:
         try:
             extras.append(_extra_database(path))
             loaded.append(path)
-        except (OSError, ParseError) as exc:
+        except (OSError, ValueError) as exc:  # ValueError: ParseError, or a path os.stat rejects (NUL byte)
             reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
             skipped.append((path, reason))
             adapter.log("warn", f"skipping GUID database {path}: {reason}")
@@ -404,7 +413,7 @@ class ResolveTask(bn.BackgroundTaskThread):
         selection = current_database(options)
         result = adapter.run(self.bv, selection.database, run_options, functions=self.functions,
                              progress=self._set_progress, cancelled=lambda: bool(self.cancelled),
-                             preview=self.preview)
+                             preview=self.preview, database_complete=selection.complete)
         self.result = result
         if result.cancelled:
             _notify(f"{self.title}: cancelled; nothing was changed", warning=True)

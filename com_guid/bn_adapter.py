@@ -22,7 +22,7 @@ from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, 
 import binaryninja as bn
 
 from .core.comcalls import (API_SPECS, ARG_ADDRESS_OF, ARG_CONST, ARG_FIELD, ARG_PARAM, ARG_RESULT, KIND_COMPARE,
-                            KIND_METHOD, MAX_ARGS, MAX_MULTI_QI, QUERY_INTERFACE, TYPE_SOURCE_FALLBACK,
+                            KIND_METHOD, MAX_API_NAME, MAX_ARGS, MAX_MULTI_QI, QUERY_INTERFACE, TYPE_SOURCE_FALLBACK,
                             TYPE_SOURCE_KNOWN, TYPE_SOURCE_NONE, TYPE_SOURCE_VIEW, ApiSpec, Arg, CallSite, ComCall,
                             GuidArg, choose_interface_type, choose_variable_interface, derive_wrapper_spec,
                             method_spec, normalize_api_name, resolve_call, unique_calls)
@@ -476,31 +476,51 @@ def find_known_guids(bv, database: GUIDDatabase, *, alignment: int = 4,
     always readable; a match seen in two chunks is kept once (the later chunk
     sees more bytes after it).
     """
+    return _scan_known_guids(bv, database, alignment=alignment, ranges=ranges, progress=progress,
+                             cancelled=cancelled, limit=limit)[0]
+
+
+def _all_zero(data: bytes) -> bool:
+    """True for a chunk of only zero bytes (unbacked, zero-filled memory): it holds no non-null GUID."""
+    return data.count(0) == len(data)
+
+
+def _scan_known_guids(bv, database: GUIDDatabase, *, alignment: int, ranges: Optional[Sequence[Tuple[int, int]]],
+                      progress: ProgressCallback, cancelled: CancelCallback,
+                      limit: int) -> Tuple[List[GuidMatch], bool]:
+    """:func:`find_known_guids` and whether the scan stopped early (the match limit or a cancellation), so that
+    a truncated scan is never taken for a complete one."""
     ranges = view_ranges(bv) if ranges is None else merge_ranges(ranges)
     total = sum(end - start for start, end in ranges) or 1
     done = 0
+    truncated = False
     found: Dict[int, GuidMatch] = {}
     for region in iter_regions(bv, ranges, overlap=PROPERTY_KEY_SIZE - 1):
         if _cancelled(cancelled):
+            truncated = True
             break
         _progress(progress, f"scanning {region.start:#x} ({min(done / total, 1.0):.0%})")
+        done += len(region.data)
+        if _all_zero(region.data):  # the null GUID is never a database entry: skip zero-filled memory fast
+            continue
         for match in database.find_known(region.data, alignment=alignment, base=region.start,
                                          max_results=max(0, limit - len(found)) + 8):  # + matches seen twice
             found[match.address] = match
-        done += len(region.data)
         if len(found) >= limit:
             log("warn", f"stopped after {limit} GUID matches")
+            truncated = True
             break
     matches: List[GuidMatch] = []
     next_free = 0
     for address in sorted(found):
         if address < next_free:
             continue
+        if len(matches) >= limit:
+            truncated = True
+            break
         matches.append(found[address])
         next_free = address + found[address].size
-        if len(matches) >= limit:
-            break
-    return matches
+    return matches, truncated
 
 
 def _has_references(bv, address: int) -> bool:
@@ -533,6 +553,8 @@ def find_candidates(bv, database: GUIDDatabase, *, alignment: int = 4, cancelled
     for region in iter_regions(bv, view_ranges(bv, executable=False)):
         if _cancelled(cancelled) or len(found) >= limit:
             break
+        if _all_zero(region.data):  # zero-filled memory holds no plausible GUID
+            continue
         for address, guid in iter_guids(region.data, alignment=alignment, base=region.start, overlapping=True):
             if address < next_free:
                 continue
@@ -552,19 +574,63 @@ def find_candidates(bv, database: GUIDDatabase, *, alignment: int = 4, cancelled
     return found
 
 
+STRING_WINDOW = CHUNK_SIZE
+STRING_WINDOW_OVERLAP = 1 << 20  # a window also asks this far beyond its end, for strings that cross it
+
+
+def _string_ranges(bv) -> List[Tuple[int, int]]:
+    """The address ranges the view's strings can lie in (its segments, else the whole view); [] when unknown."""
+    try:
+        segments = list(getattr(bv, "segments", None) or [])
+        if segments:
+            return merge_ranges([(int(s.start), int(s.end)) for s in segments])
+        return merge_ranges([(int(bv.start), int(bv.end))])
+    except Exception:
+        return []
+
+
+def _windowed_strings(getter, ranges: Sequence[Tuple[int, int]], cancelled: CancelCallback) -> Iterator[object]:
+    """The view's strings in address order, listed one window at a time so that Binary Ninja never builds every
+    string of a large view in one call and cancellation is polled between windows.  Each string is yielded by
+    the window its start lies in."""
+    for start, end in ranges:
+        position = start
+        while position < end:
+            if _cancelled(cancelled):
+                return
+            stop = min(end, position + STRING_WINDOW)
+            try:
+                batch = getter(position, min(end, stop + STRING_WINDOW_OVERLAP) - position) or []
+            except Exception as exc:
+                log("debug", f"listing strings at {position:#x} failed: {exc}")
+                return
+            for string in batch:
+                try:
+                    address = int(string.start)
+                except Exception:
+                    continue
+                if position <= address < stop:
+                    yield string
+            position = stop
+
+
 def find_string_guids(bv, database: GUIDDatabase, *, cancelled: CancelCallback = None,
                       limit: int = MAX_STRING_GUIDS) -> List[StringGuid]:
     """GUIDs written as text in the view's strings (``{8-4-4-4-12}`` or ``8-4-4-4-12``), known or not."""
     getter = getattr(bv, "get_strings", None)
     if not callable(getter):
         return []
-    try:
-        strings = getter()
-    except Exception as exc:
-        log("debug", f"listing strings failed: {exc}")
-        return []
+    ranges = _string_ranges(bv)
+    if ranges:
+        strings: Iterable[object] = _windowed_strings(getter, ranges, cancelled)
+    else:
+        try:
+            strings = getter() or []
+        except Exception as exc:
+            log("debug", f"listing strings failed: {exc}")
+            return []
     found: List[StringGuid] = []
-    for number, string in enumerate(strings or []):
+    for number, string in enumerate(strings):
         if number >= MAX_STRINGS or len(found) >= limit:
             break
         if number % 4096 == 0 and _cancelled(cancelled):
@@ -1881,6 +1947,18 @@ def _function_name(function) -> str:
     return str(getattr(function, "name", None) or f"sub_{getattr(function, 'start', 0):x}")
 
 
+def _wrapper_name(function, specs: Mapping[str, ApiSpec], pending: Mapping[int, Tuple[object, ApiSpec]]) -> str:
+    """The spec name of a derived wrapper: its function name, made unique by its address when that name is too
+    long for a spec or already names an API or another wrapper (so it never shadows one)."""
+    name = _function_name(function)
+    start = getattr(function, "start", None)
+    taken = name in specs or name in API_SPECS or any(spec.name == name for _f, spec in pending.values())
+    if len(name) <= MAX_API_NAME and not taken:
+        return name
+    suffix = f"@{start:x}" if isinstance(start, int) and start >= 0 else "@?"
+    return name[:MAX_API_NAME - len(suffix)] + suffix
+
+
 def apply_guid_annotations(bv, annotations: Sequence[GuidAnnotation], options: RunOptions, types: TypeManager,
                            summary: ApplySummary, owned: Dict[str, str], *, cancelled: CancelCallback = None,
                            settled: Optional[Mapping[int, str]] = None) -> List[AnnotationResult]:
@@ -2655,6 +2733,23 @@ def _settled_names(bv, planned: Sequence[GuidAnnotation], origins: Mapping[str, 
     return settled
 
 
+def _degraded_names(bv, planned: Sequence[GuidAnnotation], owned: Mapping[str, str]) -> Dict[int, str]:
+    """With an incomplete database: planned GUIDs the database does not know whose current name the plugin
+    wrote (it may have come from the missing data): address -> outcome text.  Their name and type are kept."""
+    kept: Dict[int, str] = {}
+    for annotation in planned:
+        if annotation.known:
+            continue
+        try:
+            current = bv.get_symbol_at(annotation.address)
+        except Exception:
+            current = None
+        name = getattr(current, "name", None)
+        if name is not None and owned.get(f"{annotation.address:x}") == name and name != annotation.symbol:
+            kept[annotation.address] = f"existing name {name} kept: the GUID database is incomplete in this run"
+    return kept
+
+
 def _entity_address(entity: str) -> Optional[int]:
     if entity.startswith(("s:", "c:")):
         return _hex_or_none(entity[2:])
@@ -2816,11 +2911,20 @@ def resolve_calls(bv, database: GUIDDatabase, functions: Iterable[object], targe
             waiting[start] = (function, set(analysis.pending_globals))
         else:
             waiting.pop(start, None)
+        # A function that already stands for an API (an import thunk among them) is that API, never a wrapper of
+        # it.  A thunk to a derived wrapper (an incremental-linking jump stub) still becomes a wrapper itself.
+        may_wrap = resolve_wrappers and level_of[start] < MAX_WRAPPER_LEVELS and start not in targets
         for f, call in per_function[start]:
             detail.owners.setdefault((call.site.address, call.spec.name), f.function)
-            if resolve_wrappers and level_of[start] < MAX_WRAPPER_LEVELS and call.spec.kind != KIND_COMPARE:
-                derived = derive_wrapper_spec(call, _function_name(function))
-                if derived is not None and start not in detail.wrappers and start not in new_wrappers:
+            if may_wrap and call.spec.kind != KIND_COMPARE and start not in detail.wrappers \
+                    and start not in new_wrappers:
+                name = _wrapper_name(function, specs, new_wrappers)
+                try:
+                    derived = derive_wrapper_spec(call, name)
+                except ValueError as exc:
+                    log("debug", f"skipping wrapper {name[:80]!r}: {exc}")
+                    continue
+                if derived is not None:
                     new_wrappers[start] = (function, derived)
         if truncated:
             log("warn", f"only the first {MAX_CALL_SITES} call sites are analysed")
@@ -2904,7 +3008,8 @@ def _target_counts(targets: Mapping[int, str]) -> Dict[str, int]:
 
 
 def run(bv, database: GUIDDatabase, options: RunOptions, *, functions: Optional[Sequence[object]] = None,
-        progress: ProgressCallback = None, cancelled: CancelCallback = None, preview: bool = False) -> RunResult:
+        progress: ProgressCallback = None, cancelled: CancelCallback = None, preview: bool = False,
+        database_complete: bool = True) -> RunResult:
     """Name GUIDs and type COM out-pointers in one undo step.
 
     Without ``functions`` the whole view is scanned for known GUIDs (and GUID
@@ -2912,15 +3017,20 @@ def run(bv, database: GUIDDatabase, options: RunOptions, *, functions: Optional[
     known IID is analysed; with ``functions`` only their calls (and the GUIDs
     those calls use) are handled.  ``preview`` stops before anything is
     changed.  Nothing is changed when the run is cancelled, also during the
-    apply phase (the undo transaction is reverted).
+    apply phase (the undo transaction is reverted).  ``database_complete``
+    False (the bundled database or an extra file could not be loaded) keeps
+    the names that came from the missing data: the scan retires nothing and
+    plugin-written names of GUIDs the database does not know are kept.
     """
     result = RunResult(preview=preview, calls_disabled=not options.resolve_calls)
     whole_view = functions is None
     scan_ranges: List[Tuple[int, int]] = []
+    scan_truncated = False
     if whole_view:
         scan_ranges = view_ranges(bv)
-        result.matches = find_known_guids(bv, database, alignment=options.alignment, ranges=scan_ranges,
-                                          progress=progress, cancelled=cancelled)
+        result.matches, scan_truncated = _scan_known_guids(bv, database, alignment=options.alignment,
+                                                           ranges=scan_ranges, progress=progress,
+                                                           cancelled=cancelled, limit=MAX_MATCHES)
         if options.scan_strings and not _cancelled(cancelled):
             _progress(progress, "reading strings")
             result.strings = find_string_guids(bv, database, cancelled=cancelled)
@@ -2977,11 +3087,16 @@ def run(bv, database: GUIDDatabase, options: RunOptions, *, functions: Optional[
     owned = state.symbols
     owned_vars = state.variables
     origins = state.origins
-    examined = _Examined(bv, scan=whole_view and len(result.matches) < MAX_MATCHES, alignment=options.alignment,
-                         ranges=scan_ranges, resolve_calls=options.resolve_calls,
+    examined = _Examined(bv, scan=whole_view and not scan_truncated and database_complete,
+                         alignment=options.alignment, ranges=scan_ranges, resolve_calls=options.resolve_calls,
                          follow_methods=options.follow_methods, resolve_wrappers=options.resolve_wrappers,
                          complete=set(detail.complete), compares=compares, failed=set(detail.failed_sites))
     settled = _settled_names(bv, planned, origins, examined, owned)
+    if not database_complete:
+        result.notes.append("the GUID database is incomplete in this run (a database could not be loaded); "
+                            "names written earlier were kept rather than retired or replaced")
+        for address, outcome in _degraded_names(bv, planned, owned).items():
+            settled.setdefault(address, outcome)
     if preview:
         preview_types = TypeManager(bv, read_only=True)
         result.annotations = preview_guid_annotations(bv, planned, options, preview_types, owned, settled)

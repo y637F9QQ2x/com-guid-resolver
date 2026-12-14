@@ -437,3 +437,42 @@ def test_message_boxes_show_names_from_the_binary_literally():
     bn.queue_response("show_message_box", bn.MessageBoxButtonResult.YesButton)
     assert plugin.adapter.ask_yes_no(plugin.MENU, "Remove <all>?")
     assert bn.MESSAGES[-1][1] == "<p>Remove &lt;all&gt;?</p>"
+
+
+def test_a_path_the_os_rejects_is_skipped_not_fatal(registered, tmp_path):
+    good = tmp_path / "extra.json"
+    storage.save_database(GUIDDatabase([(cs.UNKNOWN_CLSID, GUIDInfo("SampleImplant", "CLSID"))]), good)
+    options = plugin.Options(plugin.adapter.RunOptions(), True, ("C:/db\u0000.json", str(good)))
+    selection = plugin.current_database(options)  # os.stat raised ValueError (embedded null character) before
+    assert selection.loaded == [str(good)] and [path for path, _r in selection.skipped] == ["C:/db\u0000.json"]
+    assert selection.database.lookup(cs.UNKNOWN_CLSID) == GUIDInfo("SampleImplant", "CLSID")
+    assert not selection.complete
+
+
+def test_an_unreadable_extra_database_keeps_the_names_it_gave(registered, tmp_path):
+    extra = tmp_path / "extra.json"
+    storage.save_database(GUIDDatabase([(cs.UNKNOWN_CLSID, GUIDInfo("SampleImplant", "CLSID"))]), extra)
+    set_value("databasePaths", [str(extra)])
+    bv = cs.build_view()
+    plugin.resolve_view(bv)
+    address = cs.guid_address(cs.UNKNOWN_CLSID)
+    assert bv.user_symbols[address].name == "CLSID_SampleImplant"
+    extra.write_text("{corrupt", encoding="utf-8")
+    task = plugin.resolve_view(bv)
+    assert bv.user_symbols[address].name == "CLSID_SampleImplant"  # was renamed to a digit name
+    assert any("incomplete" in note for note in task.result.notes)
+
+
+def test_an_unavailable_bundled_database_retires_no_names(registered, monkeypatch):
+    bv = cs.build_view()
+    plugin.resolve_view(bv)
+    before = {address: symbol.name for address, symbol in bv.user_symbols.items()}
+    assert before[cs.guid_address(cs.IID_IUNKNOWN)] == "IID_IUnknown"
+
+    def broken():
+        raise ParseError("corrupt")
+
+    monkeypatch.setattr(plugin, "load_bundled", broken)
+    task = plugin.resolve_view(bv)
+    after = {address: symbol.name for address, symbol in bv.user_symbols.items()}
+    assert after == before and task.result.summary.stale_removed == 0

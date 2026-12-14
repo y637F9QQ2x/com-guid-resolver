@@ -379,49 +379,75 @@ The plugin makes no network connections and collects no telemetry.
 ## Prior art
 
 Naming COM GUIDs and typing the interface pointers of COM calls is
-established work, and this plugin is a modest, independent helper that
-builds on what the projects below showed and shared. With sincere thanks to
-their authors:
+established work. This plugin is a modest, independent helper for the same
+task, and it builds on what the projects below showed and shared. With thanks
+to their authors:
 
-- Binary Ninja itself (Vector 35 Inc.): since version 4.0 its Windows type
-  libraries map COM GUIDs to their interfaces, GUIDs are displayed with the
-  name of their interface, and *Import Type by GUID* imports the type that
-  belongs to a GUID; see
-  [Enhancing COM Reverse Engineering in Binary Ninja 4.0](https://binary.ninja/2024/02/12/enhancing-com-reverse-engineering.html).
+- Binary Ninja itself (Vector 35 Inc.). Version 4.0 added the COM features
+  described in
+  [Enhancing COM Reverse Engineering in Binary Ninja 4.0](https://binary.ninja/2024/02/12/enhancing-com-reverse-engineering.html):
+  the Windows type libraries carry metadata that maps interface GUIDs to their
+  types, and class and other GUIDs to their names, a data renderer shows a
+  `GUID` with the name of its interface, and *Import Type by GUID* in the
+  Types view imports the COM type that belongs to a GUID. All three are
+  present in Binary Ninja 6.0. When the view, its platform or its type
+  libraries already have a type with the name of an interface, this plugin
+  uses that type instead of its bundled one.
 - [COMpanion](https://github.com/Vector35/COMpanion) by Vector 35 Inc. (MIT),
-  the Binary Ninja plugin for COM reverse engineering introduced alongside
-  those features: it finds known COM GUIDs in data sections, types and names
-  them, and types the variables of calls such as `CoCreateInstance` and
-  `CoGetClassObject`. Much of what this plugin does overlaps with it, and it
-  is well worth trying.
+  the Binary Ninja plugin introduced in the same article and listed in the
+  Official catalog of the Extension Manager. Its *COMpanion - Apply Types*
+  command searches the binary's sections for the GUIDs that the platform's
+  type library knows, types them as `GUID` and names them, and types and
+  renames the out-pointer variable of `CoCreateInstance` and
+  `CoGetClassObject` calls with the interface type it imports by GUID. Both
+  steps are also part of what this plugin does.
 - The COM Helper plugin by Hex-Rays, distributed with IDA (commercial), which
-  names GUIDs from the registry or its `clsid.cfg` list and imports the
-  matching vtable types; see
+  names a GUID from the registry or IDA's `cfg/clsid.cfg` list and imports the
+  matching `<name>Vtbl` type from the loaded type libraries; see
   [Igor's Tip of the Week #93](https://hex-rays.com/blog/igors-tip-of-the-week-93-com-reverse-engineering-and-com-helper).
 - [ComIDA](https://github.com/airbus-cert/comida) by Airbus CERT
-  (Apache-2.0), an IDA plugin that finds references to known COM GUIDs and
+  (Apache-2.0), an IDA plugin that finds references to the COM class and
+  interface GUIDs registered on the machine and, with the Hex-Rays decompiler,
   infers the interface types of `CoCreateInstance`, `CoGetCallContext` and
-  `QueryInterface` calls in the decompiler.
+  `QueryInterface` calls.
 - [COM-Code-Helper](https://github.com/fboldewin/COM-Code-Helper) by Frank
   Boldewin (IDAPython scripts; the repository states no license), whose
   `ClassAndInterfaceToNames` names class and interface GUIDs and creates their
   structures, and whose second script creates vtable structures derived from
   the Microsoft SDK.
+- [r2com](https://github.com/newlog/r2com) by giomismo and newlog (a radare2
+  script; the repository states no license), which comments the instruction
+  that pushes the `rclsid` argument of `CoCreateInstance` with the CLSID and
+  the description of its COM class from a bundled CLSID list.
 - [Ghidra](https://github.com/NationalSecurityAgency/ghidra) by the National
   Security Agency (Apache-2.0), which has GUID data types and lists of known
   GUIDs to name them.
 - [win32metadata](https://github.com/microsoft/win32metadata) by Microsoft
-  (MIT), the source of the generated GUID names, interface definitions and
-  API descriptions this plugin bundles; this plugin would not exist in its
-  present form without it (see *License* below).
+  (MIT), the source of the GUID names, interface definitions and API
+  descriptions this plugin bundles (see *License* below).
+
+This plugin provides:
+
+- a GUID database bundled with it (interface, class, type library, known
+  folder, service and other GUIDs and property keys from win32metadata, plus
+  ProgIDs and further GUIDs from a small supplement), which you can extend
+  with your own files;
+- GUIDs written as text in strings, such as elevation monikers and CLSID
+  registry paths;
+- named GUID arguments and typed interface out-pointers for calls of about
+  1,100 Windows API functions, of `QueryInterface` and of the methods of the
+  interfaces they hand out, followed along call chains and through globals,
+  structure members and wrapper functions, with vtable types for the 7,845
+  interfaces of win32metadata;
+- a record of the annotations each run wrote (symbols, data variables,
+  comment lines, tags, variable names and types), so that re-runs update them
+  and *Remove COM GUID Resolver Annotations* removes them.
 
 No code from these projects is used; this implementation follows the public
 COM and Windows API documentation of Microsoft, and its data generator reads
 the metadata file as the ECMA-335 standard describes. COM GUID Resolver is
 not affiliated with or endorsed by Vector 35, Hex-Rays, Airbus, Frank
-Boldewin, the National Security Agency or Microsoft. Where one of these tools
-already serves you well, there is no need to change; this plugin covers part
-of the same ground in its own way.
+Boldewin, the authors of r2com, the National Security Agency or Microsoft.
 
 ## Development
 

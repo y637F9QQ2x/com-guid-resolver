@@ -105,7 +105,7 @@ def test_long_description_explains_commands_and_limits(manifest):
 
 def test_version(manifest):
     version = manifest["version"]
-    assert VERSION_RE.match(version) and version == "1.0.1"
+    assert VERSION_RE.match(version) and version == "1.0.2"
     from com_guid import __version__
 
     assert __version__ == version
@@ -223,7 +223,7 @@ def test_every_fixture_and_data_file_has_its_provenance_recorded():
 # --------------------------------------------------------------------------- credit, license line, paths
 
 PRIOR_ART = ("COMpanion", "Vector 35", "COM Helper", "Hex-Rays", "ComIDA", "Airbus CERT", "COM-Code-Helper",
-             "Frank Boldewin", "Ghidra", "National Security Agency", "win32metadata", "Microsoft")
+             "Frank Boldewin", "r2com", "Ghidra", "National Security Agency", "win32metadata", "Microsoft")
 
 
 def _section(readme, heading):
@@ -246,7 +246,7 @@ def test_readme_credits_prior_art_humbly():
 
 def test_long_description_credits_prior_art(manifest):
     text = manifest["longdescription"]
-    assert "**Prior art:**" in text and "COMpanion" in text and "win32metadata (MIT)" in text
+    assert "**Prior art:**" in text and "COMpanion" in text and "win32metadata (MIT)" in text and "r2com" in text
     assert "uses no code from them" in text
 
 

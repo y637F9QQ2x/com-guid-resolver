@@ -178,7 +178,8 @@ def test_gitattributes_forces_lf():
 def test_ci_matrix_and_release_workflow():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "fail-fast: false" in ci
-    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in ci
+    assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert "macos" not in ci  # macOS runners are scarce; never queue a macOS job
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "python -m coverage run -m pytest tests/" in ci and "python -m coverage report" in ci
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")

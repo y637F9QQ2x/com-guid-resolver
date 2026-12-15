@@ -278,13 +278,15 @@ def _remove_metadata(bv, key: str) -> None:
 @dataclass
 class _State:
     """What the plugin wrote in a view: ``symbols`` (address -> symbol), ``variables`` (function:variable ->
-    name) and ``origins`` (annotation -> what produced it).  A state that is not ``writable`` came from a newer
-    or unknown format: it is empty, so nothing is treated as the plugin's, and it is never stored over."""
+    name), ``origins`` (annotation -> what produced it) and ``data_vars`` (address -> type text the plugin
+    gave a data variable it defined itself).  A state that is not ``writable`` came from a newer or unknown
+    format: it is empty, so nothing is treated as the plugin's, and it is never stored over."""
 
     symbols: Dict[str, str] = field(default_factory=dict)
     variables: Dict[str, str] = field(default_factory=dict)
     origins: Dict[str, str] = field(default_factory=dict)
     writable: bool = True
+    data_vars: Dict[str, str] = field(default_factory=dict)
 
 
 def _string_map(value: object) -> Dict[str, str]:
@@ -310,11 +312,15 @@ def _load_state(bv) -> _State:
         except Exception:  # KeyError when absent; never fail a run over bookkeeping
             present = False
     if not present:
-        return _State(_metadata(bv, SYMBOLS_KEY), _metadata(bv, VARIABLES_KEY), _metadata(bv, ORIGINS_KEY))
+        symbols = _metadata(bv, SYMBOLS_KEY)
+        return _State(symbols, _metadata(bv, VARIABLES_KEY), _metadata(bv, ORIGINS_KEY),
+                      data_vars=_legacy_data_vars(bv, symbols))
     if isinstance(value, dict) and value.get("format") == STATE_FORMAT and type(value.get("version")) is int \
             and value.get("version") == STATE_VERSION:
-        return _State(_string_map(value.get("symbols")), _string_map(value.get("variables")),
-                      _string_map(value.get("origins")))
+        symbols = _string_map(value.get("symbols"))
+        data_vars = _string_map(value.get("data_vars")) if "data_vars" in value else _legacy_data_vars(bv, symbols)
+        return _State(symbols, _string_map(value.get("variables")), _string_map(value.get("origins")),
+                      data_vars=data_vars)
     version = value.get("version") if isinstance(value, dict) else None
     log("warn", f"the view's {STATE_KEY} metadata (version {version!r}) is not in a format this version of the "
                 "plugin understands; it is kept unchanged, and the annotations it lists are treated as not created "
@@ -322,12 +328,57 @@ def _load_state(bv) -> _State:
     return _State(writable=False)
 
 
+def _legacy_data_vars(bv, symbols: Mapping[str, str]) -> Dict[str, str]:
+    """For a state stored before data variables were recorded: the user data variables at the plugin's symbols
+    whose type is one the plugin assigns to a data variable of that name (:func:`_assigned_type`).  Any other
+    type is the user's choice, so that data variable is not the plugin's."""
+    found: Dict[str, str] = {}
+    for key, name in symbols.items():
+        if not _is_hex(key):
+            continue
+        address = int(key, 16)
+        try:
+            existing = bv.get_data_var_at(address) if _symbol_name_at(bv, address) == name else None
+            text = None if existing is None or getattr(existing, "auto_discovered", True) else str(existing.type)
+        except Exception:
+            text = None
+        if text is not None and _assigned_type(name, address, text):
+            found[key] = text
+    return found
+
+
+_TAG_KEYWORD = re.compile(r"\b(?:struct|class|union)\s+")
+
+
+def _type_text(text: str) -> str:
+    """``text`` without the ``struct``/``class``/``union`` keywords and spaces: Binary Ninja prints a pointer to
+    an interface the plugin declared as ``struct IWbemLocator`` as ``struct IWbemLocator*``, which this makes
+    ``IWbemLocator*``, the text the plugin parsed."""
+    return _TAG_KEYWORD.sub("", text).replace(" ", "")
+
+
+def _assigned_type(name: str, address: int, text: str) -> bool:
+    """True when ``text`` is a type the plugin assigns to a data variable it names ``name``: the GUID type of the
+    role in ``<ROLE>_...`` (or ``GUID`` when the view lacks it), or for a global ``g_<variable>`` a pointer to
+    the interface the name was made from (or the ``IUnknown`` fallback), with or without the ``struct`` keyword
+    Binary Ninja prints.  Without a record this cannot tell a user variable that happens to have that type (any
+    GUID-typed one, as every role allows ``GUID``) from the plugin's; such a variable is treated as the plugin's."""
+    suffix = f"_{address:x}"
+    stem = name[:-len(suffix)] if name.endswith(suffix) else name
+    text = _type_text(text)
+    if stem.startswith("g_"):
+        return text.endswith("*") and (text == "IUnknown*" or f"g_{variable_name(text[:-1])}" == stem)
+    role, sep, _rest = stem.partition("_")
+    return bool(sep) and text in (guid_type_for_role(role), "GUID")
+
+
 def _store_state(bv, state: _State) -> None:
     """Store ``state`` under ``STATE_KEY`` (version 1) and drop the legacy keys; nothing for a read-only state."""
     if not state.writable:
         return
     document = {"format": STATE_FORMAT, "version": STATE_VERSION, "symbols": dict(state.symbols),
-                "variables": dict(state.variables), "origins": dict(state.origins)}
+                "variables": dict(state.variables), "origins": dict(state.origins),
+                "data_vars": dict(state.data_vars)}
     if _store_metadata(bv, STATE_KEY, document):
         for key in _LEGACY_KEYS:
             _remove_metadata(bv, key)
@@ -1895,14 +1946,33 @@ def _set_comment(target, address: int, line: str) -> bool:
     return True
 
 
-def _may_retype(bv, address: int, owned: Mapping[str, str]) -> bool:
+def _plugin_data_var(existing, key: str, owned_data: Mapping[str, str], expected=None) -> bool:
+    """True when the user data variable ``existing`` is still the plugin's: its type is the one the plugin
+    gave it (``owned_data``) or assigns there now (``expected``).  A data variable the user defined, or one of
+    the plugin's that the user retyped, has another type and is never retyped or deleted."""
+    current = getattr(existing, "type", None)
+    recorded = owned_data.get(key)
+    if recorded is not None and _same_type(current, recorded):
+        return True
+    if isinstance(expected, str):  # type text (the preview, a GUID role): Binary Ninja may print "struct Name*"
+        try:
+            return current is not None and _type_text(str(current)) == _type_text(expected)
+        except Exception:
+            return False
+    return expected is not None and _same_type(current, expected)
+
+
+def _may_retype(bv, address: int, owned: Mapping[str, str], owned_data: Mapping[str, str], expected) -> bool:
+    """True when ``address`` holds no user data variable, or one that is still the plugin's: the plugin named
+    the address and the type is the plugin's (:func:`_plugin_data_var`)."""
     try:
         existing = bv.get_data_var_at(address)
     except Exception:
         existing = None
     if existing is None or getattr(existing, "auto_discovered", True):
         return True
-    return f"{address:x}" in owned
+    key = f"{address:x}"
+    return key in owned and _plugin_data_var(existing, key, owned_data, expected)
 
 
 def _symbol_owner(bv, name: str, address: int, taken: Mapping[str, int]) -> Optional[int]:
@@ -1961,15 +2031,19 @@ def _wrapper_name(function, specs: Mapping[str, ApiSpec], pending: Mapping[int, 
 
 def apply_guid_annotations(bv, annotations: Sequence[GuidAnnotation], options: RunOptions, types: TypeManager,
                            summary: ApplySummary, owned: Dict[str, str], *, cancelled: CancelCallback = None,
-                           settled: Optional[Mapping[int, str]] = None) -> List[AnnotationResult]:
+                           settled: Optional[Mapping[int, str]] = None,
+                           owned_data: Optional[Dict[str, str]] = None) -> List[AnnotationResult]:
     """Type, name and comment the planned GUIDs; returns what happened to each.
 
     ``settled`` maps addresses whose current name came from a call this run did not analyse again to the
-    reason; their name and type are kept (a scan alone must not undo what a call showed).
+    reason; their name and type are kept (a scan alone must not undo what a call showed).  ``owned_data``
+    records the types the plugin gave the data variables it defined (see :func:`_may_retype`); the ones
+    defined here are added.
     """
     taken: Dict[str, int] = {}
     results: List[AnnotationResult] = []
     settled = settled or {}
+    owned_data = owned_data if owned_data is not None else {}
     for number, annotation in enumerate(annotations):
         _poll(cancelled, number)
         try:
@@ -1991,7 +2065,7 @@ def apply_guid_annotations(bv, annotations: Sequence[GuidAnnotation], options: R
             if options.name_guids:
                 type_name = types.guid_type_name(annotation.role)
                 typed = False
-                if type_name is not None and _may_retype(bv, annotation.address, owned):
+                if type_name is not None and _may_retype(bv, annotation.address, owned, owned_data, type_name):
                     guid_type = types.parse(type_name)
                     if guid_type is not None:
                         if _user_data_var_is(bv, annotation.address, guid_type):
@@ -1999,6 +2073,7 @@ def apply_guid_annotations(bv, annotations: Sequence[GuidAnnotation], options: R
                             confirmed = True
                         else:
                             bv.define_user_data_var(annotation.address, guid_type)
+                            owned_data[f"{annotation.address:x}"] = str(guid_type)  # as Binary Ninja prints it
                             summary.guids_typed += 1
                             changed = True
                         typed = True
@@ -2128,7 +2203,8 @@ def _type_variable(function, var, var_type, base_name: str, options: RunOptions,
 
 
 def _type_global(bv, address: int, pointer_type, base_name: str, summary: ApplySummary, owned: Dict[str, str],
-                 taken: Dict[str, int], *, dry_run: bool = False) -> Tuple[bool, Optional[str], str]:
+                 taken: Dict[str, int], owned_data: Dict[str, str], *,
+                 dry_run: bool = False) -> Tuple[bool, Optional[str], str]:
     """Type a global out-pointer and name it ``g_<name>`` unless it already has a name (``dry_run``: only work
     out what would happen)."""
     pointer_size = _pointer_size(bv)
@@ -2150,13 +2226,14 @@ def _type_global(bv, address: int, pointer_type, base_name: str, summary: ApplyS
         return False, None, "out-pointer constant is not a writable global; not typed"
     if _inside_function(bv, address):
         return False, None, "out-pointer points into code; not typed"
-    if not _may_retype(bv, address, owned):
+    if not _may_retype(bv, address, owned, owned_data, pointer_type):
         return False, None, "existing user data variable kept"
     if not dry_run:
         if _user_data_var_is(bv, address, pointer_type):
             summary.unchanged += 1
         else:
             bv.define_user_data_var(address, pointer_type)
+            owned_data[f"{address:x}"] = str(pointer_type)
             summary.globals_typed += 1
     name, kept = _name_data(bv, address, f"g_{base_name}", owned, taken, dry_run=dry_run)
     return True, name, "" if name else f"existing name kept: {kept}"
@@ -2226,14 +2303,16 @@ def _holds_interface(arg: Arg) -> bool:
 def apply_calls(bv, calls: Sequence[ComCall], functions: Mapping[Tuple[int, str], object], options: RunOptions,
                 types: TypeManager, summary: ApplySummary, owned: Dict[str, str], owned_vars: Dict[str, str], *,
                 cancelled: CancelCallback = None, notes: Optional[List[str]] = None,
-                dry_run: bool = False) -> List[AppliedCall]:
+                dry_run: bool = False, owned_data: Optional[Dict[str, str]] = None) -> List[AppliedCall]:
     """Type the out-pointers, name GUID variables, comment and tag the calls.
 
     ``dry_run`` (the preview) changes nothing and returns what a run would do: the variable names and types
     of the out-pointers, the IUnknown fallback and why an out-pointer cannot be typed.  It needs a read-only
-    :class:`TypeManager` and copies of ``owned`` and ``owned_vars``.
+    :class:`TypeManager` and copies of ``owned``, ``owned_vars`` and ``owned_data`` (the types the plugin
+    gave the data variables it defined, see :func:`_may_retype`).
     """
     notes = notes if notes is not None else []
+    owned_data = owned_data if owned_data is not None else {}
     choices: Dict[Tuple[int, str, int], Tuple[Optional[str], str]] = {}
     per_variable: Dict[Tuple[int, object], List[str]] = {}
     wanted: Set[str] = set()
@@ -2272,7 +2351,7 @@ def apply_calls(bv, calls: Sequence[ComCall], functions: Mapping[Tuple[int, str]
             for output in call.outputs:
                 results.append(_apply_output(bv, call, output, function, options, types, usable, choices, decided,
                                              typed_vars, used_names, summary, owned, owned_vars, taken,
-                                             dry_run=dry_run))
+                                             owned_data, dry_run=dry_run))
             if not call.outputs and options.type_variables and call.spec.primary_output is not None:
                 note = _missing_output_note(call)
             if function is not None and not dry_run:
@@ -2320,7 +2399,7 @@ def _missing_output_note(call: ComCall) -> str:
 
 def _apply_output(bv, call: ComCall, output, function, options: RunOptions, types: TypeManager, usable: Set[str],
                   choices, decided, typed_vars, used_names, summary: ApplySummary, owned, owned_vars,
-                  taken, *, dry_run: bool = False) -> OutputResult:
+                  taken, owned_data, *, dry_run: bool = False) -> OutputResult:
     label = _output_label(call, output.index)
     type_name, source = choices.get((call.site.address, call.spec.name, output.index), (None, TYPE_SOURCE_NONE))
     arg = output.arg
@@ -2367,8 +2446,9 @@ def _apply_output(bv, call: ComCall, output, function, options: RunOptions, type
         return OutputResult(output.index, output.interface, type_name if typed else None,
                             source if typed else TYPE_SOURCE_NONE, variable, note, label)
     if arg.kind == ARG_CONST:
-        typed, variable, note = _type_global(bv, arg.value, pointer_type, base_name, summary, owned, taken,
-                                             dry_run=dry_run)
+        global_type = f"{type_name}*" if dry_run else pointer_type  # the preview compares the type text
+        typed, variable, note = _type_global(bv, arg.value, global_type, base_name, summary, owned, taken,
+                                             owned_data, dry_run=dry_run)
         return OutputResult(output.index, output.interface, type_name if typed else None,
                             source if typed else TYPE_SOURCE_NONE, variable, note, label)
     if arg.kind == ARG_FIELD:
@@ -2758,7 +2838,7 @@ def _entity_address(entity: str) -> Optional[int]:
 
 def _reconcile(bv, origins: Dict[str, str], fresh: Mapping[str, Set[str]], examined: _Examined,
                owned: Dict[str, str], owned_vars: Dict[str, str], summary: ApplySummary,
-               cancelled: CancelCallback) -> Dict[str, str]:
+               cancelled: CancelCallback, owned_data: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     """Merge this run's origins into the stored ones and remove the annotations that have none left.
 
     An origin is dropped only when this run examined it again (:meth:`_Examined.covers`) and did not find it;
@@ -2766,6 +2846,7 @@ def _reconcile(bv, origins: Dict[str, str], fresh: Mapping[str, Set[str]], exami
     earlier version without a record are left alone.  Returns the new records.
     """
     records: Dict[str, str] = {}
+    owned_data = owned_data if owned_data is not None else {}
     for number, entity in enumerate(sorted(set(origins) | set(fresh))):
         _poll(cancelled, number)
         if entity.startswith("s:") and entity[2:] not in owned:
@@ -2791,14 +2872,17 @@ def _reconcile(bv, origins: Dict[str, str], fresh: Mapping[str, Set[str]], exami
             records[entity] = " ".join(sorted(kept | ({guid} if guid else set())))
             continue
         try:
-            _tear_down(bv, entity, owned, owned_vars, summary)
+            _tear_down(bv, entity, owned, owned_vars, summary, owned_data)
         except Exception as exc:
             log("debug", f"could not remove the stale annotation {entity}: {exc}")
     return records
 
 
-def _tear_down(bv, entity: str, owned: Dict[str, str], owned_vars: Dict[str, str], summary: ApplySummary) -> None:
-    """Remove one stale annotation (only while it is still the plugin's: same symbol or variable name)."""
+def _tear_down(bv, entity: str, owned: Dict[str, str], owned_vars: Dict[str, str], summary: ApplySummary,
+               owned_data: Optional[Dict[str, str]] = None) -> None:
+    """Remove one stale annotation (only while it is still the plugin's: same symbol or variable name; a data
+    variable only while it has the type the plugin gave it, ``owned_data``)."""
+    owned_data = owned_data if owned_data is not None else {}
     kind, key = entity[:2], entity[2:]
     if kind == "s:":
         address = int(key, 16)
@@ -2807,13 +2891,15 @@ def _tear_down(bv, entity: str, owned: Dict[str, str], owned_vars: Dict[str, str
             bv.undefine_user_symbol(symbol)
             undefine = getattr(bv, "undefine_user_data_var", None)
             data_var = bv.get_data_var_at(address)
-            if callable(undefine) and data_var is not None and not getattr(data_var, "auto_discovered", True):
+            if callable(undefine) and data_var is not None and not getattr(data_var, "auto_discovered", True) \
+                    and _plugin_data_var(data_var, key, owned_data):
                 undefine(address)
             comment = bv.get_comment_at(address)
             if comment and COMMENT_PREFIX in comment:
                 bv.set_comment_at(address, strip_comment(comment))
             summary.stale_removed += 1
         owned.pop(key, None)
+        owned_data.pop(key, None)
     elif kind == "v:":
         start, _sep, identifier = key.partition(":")
         function = bv.get_function_at(int(start, 16))
@@ -3086,6 +3172,7 @@ def run(bv, database: GUIDDatabase, options: RunOptions, *, functions: Optional[
     state = _load_state(bv)
     owned = state.symbols
     owned_vars = state.variables
+    owned_data = state.data_vars
     origins = state.origins
     examined = _Examined(bv, scan=whole_view and not scan_truncated and database_complete,
                          alignment=options.alignment, ranges=scan_ranges, resolve_calls=options.resolve_calls,
@@ -3099,9 +3186,11 @@ def run(bv, database: GUIDDatabase, options: RunOptions, *, functions: Optional[
             settled.setdefault(address, outcome)
     if preview:
         preview_types = TypeManager(bv, read_only=True)
-        result.annotations = preview_guid_annotations(bv, planned, options, preview_types, owned, settled)
+        result.annotations = preview_guid_annotations(bv, planned, options, preview_types, owned, settled,
+                                                      owned_data=owned_data)
         result.calls = apply_calls(bv, calls, owners, options, preview_types, ApplySummary(), dict(owned),
-                                   dict(owned_vars), notes=result.notes, dry_run=True)
+                                   dict(owned_vars), notes=result.notes, dry_run=True,
+                                   owned_data=dict(owned_data))
         return result
     _progress(progress, f"applying {len(planned)} GUIDs and {len(calls)} calls (cancel reverts everything)")
     types = TypeManager(bv)
@@ -3113,7 +3202,7 @@ def run(bv, database: GUIDDatabase, options: RunOptions, *, functions: Optional[
             annotations: List[AnnotationResult] = []
             if options.name_guids or options.comment_guids:
                 annotations = apply_guid_annotations(bv, planned, options, types, summary, owned,
-                                                     cancelled=cancelled, settled=settled)
+                                                     cancelled=cancelled, settled=settled, owned_data=owned_data)
             else:
                 annotations = [AnnotationResult(a, f"not applied: naming is off (setting {SETTINGS_GROUP}.nameGuids)")
                                for a in planned]
@@ -3121,12 +3210,12 @@ def run(bv, database: GUIDDatabase, options: RunOptions, *, functions: Optional[
             strings = apply_strings(bv, result.strings, summary, cancelled=cancelled) if result.strings else []
             notes: List[str] = []
             applied = apply_calls(bv, calls, owners, options, types, summary, owned, owned_vars,
-                                  cancelled=cancelled, notes=notes)
+                                  cancelled=cancelled, notes=notes, owned_data=owned_data)
             _apply_wrappers(detail.wrappers, options, types, summary, owned_vars, cancelled)
             if options.type_variables:
                 _type_exports(bv, exports, types, summary)
-            records = _reconcile(bv, origins, fresh, examined, owned, owned_vars, summary, cancelled)
-            _store_state(bv, _State(owned, owned_vars, records, state.writable))
+            records = _reconcile(bv, origins, fresh, examined, owned, owned_vars, summary, cancelled, owned_data)
+            _store_state(bv, _State(owned, owned_vars, records, state.writable, owned_data))
     except _Cancelled:
         result.cancelled = True
         result.annotations = [AnnotationResult(a, "not applied (cancelled)") for a in planned]
@@ -3156,12 +3245,15 @@ def _is_hex(text: str) -> bool:
 
 def preview_guid_annotations(bv, annotations: Sequence[GuidAnnotation], options: RunOptions, types: TypeManager,
                              owned: Mapping[str, str],
-                             settled: Optional[Mapping[int, str]] = None) -> List[AnnotationResult]:
+                             settled: Optional[Mapping[int, str]] = None, *,
+                             owned_data: Optional[Mapping[str, str]] = None) -> List[AnnotationResult]:
     """What :func:`apply_guid_annotations` would do with each annotation, without changing anything."""
     taken: Dict[str, int] = {}
     settled = settled or {}
+    owned_data = owned_data if owned_data is not None else {}
     return [AnnotationResult(a, settled[a.address] if a.address in settled else
-                             _preview_outcome(bv, a, options, types, owned, taken)) for a in annotations]
+                             _preview_outcome(bv, a, options, types, owned, taken, owned_data))
+            for a in annotations]
 
 
 def _preview_type_name(types: TypeManager, role: str) -> str:
@@ -3173,7 +3265,7 @@ def _preview_type_name(types: TypeManager, role: str) -> str:
 
 
 def _preview_outcome(bv, annotation: GuidAnnotation, options: RunOptions, types: TypeManager,
-                     owned: Mapping[str, str], taken: Dict[str, int]) -> str:
+                     owned: Mapping[str, str], taken: Dict[str, int], owned_data: Mapping[str, str]) -> str:
     address = annotation.address
     containing = functions_containing(bv, address)
     if containing:
@@ -3188,7 +3280,7 @@ def _preview_outcome(bv, annotation: GuidAnnotation, options: RunOptions, types:
             existing = bv.get_data_var_at(address)
         except Exception:
             existing = None
-        if not _may_retype(bv, address, owned):
+        if not _may_retype(bv, address, owned, owned_data, type_name):
             kept.append("existing data variable kept")
         elif existing is None or str(getattr(existing, "type", "")) != type_name:
             actions.append(f"typed {type_name}")
@@ -3267,10 +3359,12 @@ def define_guid_at(bv, address: int, database: GUIDDatabase) -> Optional[DefineR
     typed = False
     with _undo_group(bv):
         type_name = types.guid_type_name(annotation.role)
-        if type_name is not None and _may_retype(bv, address, owned):
+        # A user data variable that already has exactly this type cannot be told from the plugin's and is claimed.
+        if type_name is not None and _may_retype(bv, address, owned, state.data_vars, type_name):
             guid_type = types.parse(type_name)
             if guid_type is not None:
                 bv.define_user_data_var(address, guid_type)
+                state.data_vars[f"{address:x}"] = str(guid_type)
                 typed = True
         written, kept = _name_data(bv, address, annotation.symbol, owned, {})
         if written is not None:  # a manual definition stays until its GUID is no longer at the address
@@ -3372,6 +3466,7 @@ def _remove_annotations(bv, cancelled: CancelCallback) -> RemovalSummary:
     state = _load_state(bv)
     owned = state.symbols
     owned_vars = state.variables
+    owned_data = state.data_vars
     with _undo_group(bv):
         for number, (key, name) in enumerate(owned.items()):
             _poll(cancelled, number)
@@ -3384,7 +3479,8 @@ def _remove_annotations(bv, cancelled: CancelCallback) -> RemovalSummary:
                     bv.undefine_user_symbol(symbol)
                     summary.symbols += 1
                     data_var = bv.get_data_var_at(address)
-                    if data_var is not None and not getattr(data_var, "auto_discovered", True):
+                    if data_var is not None and not getattr(data_var, "auto_discovered", True) \
+                            and _plugin_data_var(data_var, key, owned_data):  # not one the user defined or retyped
                         bv.undefine_user_data_var(address)
                         summary.data_variables += 1
             except Exception as exc:

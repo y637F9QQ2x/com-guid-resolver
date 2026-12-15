@@ -105,7 +105,7 @@ def test_long_description_explains_commands_and_limits(manifest):
 
 def test_version(manifest):
     version = manifest["version"]
-    assert VERSION_RE.match(version) and version == "1.0.3"
+    assert VERSION_RE.match(version) and version == "1.0.4"
     from com_guid import __version__
 
     assert __version__ == version

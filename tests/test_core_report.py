@@ -221,3 +221,15 @@ def test_text_from_the_binary_is_inert_markdown():
     db = database()
     search = search_markdown("<b>[x](y)", [], db)
     assert r"# GUID database search: &lt;b&gt;\[x\](y)" in search and "<b>" not in search
+
+
+def test_plaintext_report_says_how_many_rows_were_left_out():
+    many = annotations()[:1] * (MAX_REPORT_ROWS + 5)
+    calls = [AppliedCall(sample_call(), "IWbemLocator", "known", "pWbemLocator")] * (MAX_REPORT_ROWS + 3)
+    strings = [StringGuid(0x4000, CLSID, (GUIDInfo("WbemLocator", "CLSID"),), "{%s}" % CLSID)] * (MAX_REPORT_ROWS + 2)
+    candidates = [(0x5000, CLSID)] * (MAX_REPORT_ROWS + 1)
+    text = results_plaintext("t", annotations=many, calls=calls, strings=strings, candidates=candidates)
+    for left_out in (5, 3, 2, 1):
+        assert f"  ... {left_out} more rows not shown (showing the first {MAX_REPORT_ROWS})" in text.splitlines()
+    exact = results_plaintext("t", annotations=annotations()[:1] * MAX_REPORT_ROWS)
+    assert "more rows not shown" not in exact  # nothing was left out, so nothing is said

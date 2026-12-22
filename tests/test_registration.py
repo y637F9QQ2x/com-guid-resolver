@@ -133,7 +133,7 @@ def test_registered_actions_work_through_the_wrappers(unload):
     assert address_command["is_valid"](bv, "x") is False
     identify = commands[f"{MENU}\\Identify GUID Here"]
     assert identify["is_valid"](bv, bv.end - 8) is True  # also for addresses without 16 readable bytes
-    assert identify["action"](bv, bv.end - 8).endswith("there is no GUID text")
+    assert identify["action"](bv, bv.end - 8).text.endswith("there is no GUID text")
     # The wrapper turns exceptions into a log entry instead of propagating into Binary Ninja.
     assert function_command["action"](bv, None) is None
     assert any(level == "error" and "resolve_function failed" in text for level, text, _logger in bn.LOG)

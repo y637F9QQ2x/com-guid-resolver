@@ -208,11 +208,11 @@ def test_task_failures_are_logged(monkeypatch):
 
 def test_define_guid_command():
     bv = cs.build_view()
-    message = plugin.define_guid_command(bv, cs.guid_address(cs.IID_ITASKSERVICE))
+    message = plugin.define_guid_command(bv, cs.guid_address(cs.IID_ITASKSERVICE)).text
     assert message.endswith("is IID_ITaskService; symbol IID_ITaskService written; typed as IID")
     bv.write_bytes(cs.RDATA + 0x200, cs.UNKNOWN_IID.to_bytes())
-    assert "is not in the GUID database; symbol GUID_" in plugin.define_guid_command(bv, cs.RDATA + 0x200)
-    assert plugin.define_guid_command(bv, cs.BASE + cs.SIZE - 1) is None
+    assert "is not in the GUID database; symbol GUID_" in plugin.define_guid_command(bv, cs.RDATA + 0x200).text
+    assert plugin.define_guid_command(bv, cs.BASE + cs.SIZE - 1).text is None
     assert bn.MESSAGES == []  # headless: the log only
     bn.STATE["ui"] = True
     plugin.define_guid_command(bv, cs.guid_address(cs.IID_ITASKSERVICE))

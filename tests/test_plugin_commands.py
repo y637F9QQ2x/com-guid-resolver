@@ -93,7 +93,7 @@ def test_cancelled_task_tells_the_ui():
 
 def test_identify_command_changes_nothing():
     bv = cs.build_view()
-    text = plugin.identify_command(bv, cs.guid_address(cs.IID_IMEDIACONTROL))
+    text = plugin.identify_command(bv, cs.guid_address(cs.IID_IMEDIACONTROL)).text
     assert text.endswith("IID_IMediaControl, LIBID_QuartzNetTypeLib") and bv.mutations == []
     bn.STATE["ui"] = True
     plugin.identify_command(bv, cs.guid_address(cs.CLSID_WBEMLOCATOR))
@@ -112,7 +112,7 @@ def test_define_guid_refuses_code_without_confirmation():
     assert plugin.define_guid_command(bv, address) is None  # the question was answered No
     assert bn.MESSAGES[-2][2] == bn.MessageBoxButtonSet.YesNoButtonSet
     yes()
-    assert plugin.define_guid_command(bv, address).endswith("typed as IID")
+    assert plugin.define_guid_command(bv, address).text.endswith("typed as IID")
     assert bv.data_vars[address].type.text == "IID"
 
 
@@ -124,7 +124,7 @@ def test_name_guid_command_saves_to_the_first_database(registered, tmp_path):
     address = cs.guid_address(cs.UNKNOWN_CLSID)
     bn.queue_response("get_choice_input", 1)  # CLSID
     bn.queue_response("get_text_line_input", "CLSID_SampleImplant")
-    text = plugin.name_guid_command(bv, address)
+    text = plugin.name_guid_command(bv, address).text
     assert text.startswith(f"Saved {cs.UNKNOWN_CLSID} as CLSID_SampleImplant in {path}.")
     saved = storage.load_database(path)
     assert saved.lookup(cs.UNKNOWN_CLSID) == GUIDInfo("SampleImplant", "CLSID") and saved.source == "mine"
@@ -152,7 +152,8 @@ def test_name_guid_command_cancel_and_errors(registered, tmp_path):
     assert plugin.name_guid_command(bv, address) is None  # name dialog cancelled
     bn.queue_response("get_choice_input", 0)
     bn.queue_response("get_text_line_input", "not a name")
-    assert plugin.name_guid_command(bv, address).startswith("Not saved: ")
+    assert plugin.name_guid_command(bv, address) is None  # an invalid name: refused before any work starts
+    assert bn.LOG[-1][0] == "error" and bn.LOG[-1][1].startswith("Not saved: ")
     bn.queue_response("get_choice_input", 0)
     bn.queue_response("get_text_line_input", "IMine")
     assert plugin.name_guid_command(bv, address) is None  # no file chosen
@@ -161,14 +162,14 @@ def test_name_guid_command_cancel_and_errors(registered, tmp_path):
     set_paths([str(broken)])
     bn.queue_response("get_choice_input", 0)
     bn.queue_response("get_text_line_input", "IID_IMine")
-    assert "is not a GUID database the plugin can extend" in plugin.name_guid_command(bv, address)
+    assert "is not a GUID database the plugin can extend" in plugin.name_guid_command(bv, address).text
     assert broken.read_text(encoding="utf-8") == "{not json"  # left unchanged
     directory = tmp_path / "a directory"
     directory.mkdir()
     set_paths([str(directory / "sub" / "x.json")])
     bn.queue_response("get_choice_input", 0)
     bn.queue_response("get_text_line_input", "IMine")
-    assert "could not be written" in plugin.name_guid_command(bv, address)
+    assert "could not be written" in plugin.name_guid_command(bv, address).text
     assert not (directory / "sub").exists() and list(directory.iterdir()) == []  # nothing was created
     assert plugin.name_guid_command(bv, cs.BASE + cs.SIZE - 4) is None  # nothing to read
 
@@ -181,7 +182,7 @@ def test_name_guid_in_code_saves_but_does_not_define(registered, tmp_path):
     bv.write_bytes(address, cs.UNKNOWN_IID.to_bytes())
     bn.queue_response("get_choice_input", 0)
     bn.queue_response("get_text_line_input", "IInCode")
-    text = plugin.name_guid_command(bv, address)
+    text = plugin.name_guid_command(bv, address).text
     # Saved, not defined, and the message says why (Define GUID Here asks first in the same situation).
     assert text.startswith(f"Saved {cs.UNKNOWN_IID} as IID_IInCode in {path}. The GUID was not defined at "
                            f"0x{address:x}: 0x{address:x} lies inside the function main.")
@@ -201,7 +202,7 @@ def test_name_guid_in_code_asks_in_the_ui(registered, tmp_path, answer):
     bn.queue_response("get_choice_input", 0)
     bn.queue_response("get_text_line_input", "IInCode")
     bn.queue_response("show_message_box", answer)
-    text = plugin.name_guid_command(bv, address)
+    text = plugin.name_guid_command(bv, address).text
     question = next(m for m in bn.MESSAGES if m[2] == bn.MessageBoxButtonSet.YesNoButtonSet)
     assert "lies inside the function main" in question[1] and question[1].endswith("Define the GUID there anyway?</p>")
     if answer == bn.MessageBoxButtonResult.YesButton:
@@ -376,7 +377,7 @@ def test_name_guid_refuses_to_save_past_the_database_limits(registered, tmp_path
     address = cs.guid_address(cs.UNKNOWN_CLSID)
     bn.queue_response("get_choice_input", 1)
     bn.queue_response("get_text_line_input", "SampleImplant")
-    text = plugin.name_guid_command(bv, address)
+    text = plugin.name_guid_command(bv, address).text
     assert text == f"Not saved: {path} would exceed the GUID database limits; it was left unchanged."
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before and address not in bv.user_symbols
     assert sorted(p.name for p in tmp_path.iterdir()) == ["mine.json"]
@@ -384,13 +385,13 @@ def test_name_guid_refuses_to_save_past_the_database_limits(registered, tmp_path
     monkeypatch.setattr(core_database, "MAX_ENTRIES", 250_000)
     bn.queue_response("get_choice_input", 1)
     bn.queue_response("get_text_line_input", "SampleImplant")
-    assert plugin.name_guid_command(bv, address).startswith("Not saved: ")
+    assert plugin.name_guid_command(bv, address).text.startswith("Not saved: ")
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
     monkeypatch.undo()
     set_paths([str(path)])
     bn.queue_response("get_choice_input", 1)
     bn.queue_response("get_text_line_input", "SampleImplant")
-    assert plugin.name_guid_command(bv, address).startswith(f"Saved {cs.UNKNOWN_CLSID} as CLSID_SampleImplant")
+    assert plugin.name_guid_command(bv, address).text.startswith(f"Saved {cs.UNKNOWN_CLSID} as CLSID_SampleImplant")
     assert storage.load_database(path).lookup(cs.UNKNOWN_CLSID) == GUIDInfo("SampleImplant", "CLSID")
 
 
@@ -404,6 +405,84 @@ def test_name_guid_reports_an_unwritable_file(registered, tmp_path, monkeypatch)
     monkeypatch.setattr(storage.os, "replace", broken_replace)
     bn.queue_response("get_choice_input", 0)
     bn.queue_response("get_text_line_input", "IMine")
-    text = plugin.name_guid_command(cs.build_view(), cs.guid_address(cs.UNKNOWN_IID))
+    text = plugin.name_guid_command(cs.build_view(), cs.guid_address(cs.UNKNOWN_IID)).text
     assert text.startswith(f"Not saved: {path} could not be written (disk full)")
     assert text.endswith("(an unfinished .tmp-*.part file may remain next to it)") and not path.exists()
+
+
+# --------------------------------------------------------------------------- per-address work in the background
+
+
+def _in_command_task():
+    import sys
+    frame = sys._getframe(1)
+    while frame is not None:
+        if frame.f_code.co_name == "run" and isinstance(frame.f_locals.get("self"), plugin._CommandTask):
+            return True
+        frame = frame.f_back
+    return False
+
+
+def test_per_address_commands_load_and_save_databases_in_a_background_task(registered, tmp_path, monkeypatch):
+    calls = []
+    real_current, real_load, real_save = plugin.current_database, storage.load_database, storage.save_database
+
+    def spy(name, real):
+        def wrapper(*args, **kwargs):
+            calls.append((name, _in_command_task()))
+            return real(*args, **kwargs)
+        return wrapper
+
+    monkeypatch.setattr(plugin, "current_database", spy("current_database", real_current))
+    monkeypatch.setattr(storage, "load_database", spy("load_database", real_load))
+    monkeypatch.setattr(storage, "save_database", spy("save_database", real_save))
+    bv = cs.build_view()
+    task = plugin.identify_command(bv, cs.guid_address(cs.IID_IMEDIACONTROL))
+    assert isinstance(task, plugin._CommandTask) and task.can_cancel and task.finished
+    task = plugin.define_guid_command(bv, cs.guid_address(cs.IID_ITASKSERVICE))
+    assert isinstance(task, plugin._CommandTask) and task.text.endswith("typed as IID")
+    assert [name for name, _inside in calls] == ["current_database"] * 2 and all(inside for _n, inside in calls)
+    path = tmp_path / "mine.json"
+    storage.save_database(GUIDDatabase([(cs.UNKNOWN_IID, GUIDInfo("Old", "IID"))], source="mine"), path)
+    calls.clear()
+    set_paths([str(path)])
+    bn.queue_response("get_choice_input", 1)
+    bn.queue_response("get_text_line_input", "SampleImplant")
+    task = plugin.name_guid_command(bv, cs.guid_address(cs.UNKNOWN_CLSID))
+    assert isinstance(task, plugin._CommandTask) and task.text.startswith(f"Saved {cs.UNKNOWN_CLSID}")
+    assert {"load_database", "save_database", "current_database"} <= {name for name, _inside in calls}
+    assert all(inside for _name, inside in calls)  # none of the work ran in the command callback
+    assert plugin._claim(bv)  # the task released the view
+    plugin._release(bv)
+
+
+def test_name_guid_asks_about_code_before_it_starts_the_work(registered, tmp_path):
+    path = tmp_path / "mine.json"
+    set_paths([str(path)])
+    bv = cs.build_view()
+    address = cs.TEXT + 0x40
+    bv.write_bytes(address, cs.UNKNOWN_IID.to_bytes())
+    bn.STATE["ui"] = True
+    bn.queue_response("get_choice_input", 0)
+    bn.queue_response("get_text_line_input", "IInCode")
+    bn.queue_response("show_message_box", bn.MessageBoxButtonResult.NoButton)
+    task = plugin.name_guid_command(bv, address)
+    question = next(m for m in bn.MESSAGES if m[2] == bn.MessageBoxButtonSet.YesNoButtonSet)
+    assert question[1].startswith(f"<p>{cs.UNKNOWN_IID} will be saved as IID_IInCode in {path}.")
+    assert "The GUID was not defined" in task.text and storage.load_database(path).lookup(cs.UNKNOWN_IID)
+
+
+def test_interface_type_commands_claim_the_view():
+    bv = cs.build_view()
+    assert plugin._claim(bv)  # a run or a removal is changing the view
+    bn.queue_response("get_text_line_input", "IStream")
+    assert plugin.define_interfaces_command(bv) is None
+    assert plugin.define_interface_command(bv) is None
+    assert bv.user_types == {}  # nothing was defined while the other writer held the view
+    assert sum(1 for _l, text, _n in bn.LOG if text == plugin.BUSY_TEXT) == 2
+    plugin._release(bv)
+    assert plugin.define_interfaces_command(bv).text.startswith("defined: ")
+    bn.queue_response("get_text_line_input", "IStream")
+    assert plugin.define_interface_command(bv).text == "IStream already exists in this view; nothing was changed."
+    assert plugin._claim(bv)  # both tasks released the view when they ended
+    plugin._release(bv)

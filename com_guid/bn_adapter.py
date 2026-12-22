@@ -34,7 +34,7 @@ from .core.naming import (COMMENT_PREFIX, ROLE_PKEY, GuidAnnotation, OutputResul
                           guid_symbol, guid_type_for_role, local_guid_name, merge_comment, plan_guid_annotations,
                           string_comment, strip_comment, unique_name, variable_name)
 from .core.report import AnnotationResult, AppliedCall, StringGuid
-from .core.textguid import decode_c_string, guids_in_text
+from .core.textguid import MAX_GUIDS_PER_TEXT, decode_c_string, guids_in_text
 from .core.vtable import COMMON_INTERFACES, FALLBACK_TYPES, KNOWN_VTABLES, TypeBundle, build_type_bundle, \
     fallback_bundle
 
@@ -640,10 +640,12 @@ def _string_ranges(bv) -> List[Tuple[int, int]]:
         return []
 
 
-def _windowed_strings(getter, ranges: Sequence[Tuple[int, int]], cancelled: CancelCallback) -> Iterator[object]:
+def _windowed_strings(getter, ranges: Sequence[Tuple[int, int]], cancelled: CancelCallback,
+                      failed: Optional[List[int]] = None) -> Iterator[object]:
     """The view's strings in address order, listed one window at a time so that Binary Ninja never builds every
     string of a large view in one call and cancellation is polled between windows.  Each string is yielded by
-    the window its start lies in."""
+    the window its start lies in.  A window that cannot be listed is logged, its start appended to ``failed``,
+    and the scan goes on with the next one."""
     for start, end in ranges:
         position = start
         while position < end:
@@ -653,8 +655,11 @@ def _windowed_strings(getter, ranges: Sequence[Tuple[int, int]], cancelled: Canc
             try:
                 batch = getter(position, min(end, stop + STRING_WINDOW_OVERLAP) - position) or []
             except Exception as exc:
-                log("debug", f"listing strings at {position:#x} failed: {exc}")
-                return
+                log("warn", f"listing strings at {position:#x} failed, its GUID text is not scanned: {exc}")
+                if failed is not None:
+                    failed.append(position)
+                position = stop
+                continue
             for string in batch:
                 try:
                     address = int(string.start)
@@ -668,21 +673,36 @@ def _windowed_strings(getter, ranges: Sequence[Tuple[int, int]], cancelled: Canc
 def find_string_guids(bv, database: GUIDDatabase, *, cancelled: CancelCallback = None,
                       limit: int = MAX_STRING_GUIDS) -> List[StringGuid]:
     """GUIDs written as text in the view's strings (``{8-4-4-4-12}`` or ``8-4-4-4-12``), known or not."""
+    return _scan_string_guids(bv, database, cancelled=cancelled, limit=limit)[0]
+
+
+def _scan_string_guids(bv, database: GUIDDatabase, *, cancelled: CancelCallback,
+                       limit: int) -> Tuple[List[StringGuid], bool]:
+    """:func:`find_string_guids` and whether GUID text was left out (a string list that could not be read, the
+    string or GUID limits, or a string with more GUIDs than are read from one), each logged at warn level."""
     getter = getattr(bv, "get_strings", None)
     if not callable(getter):
-        return []
+        return [], False
     ranges = _string_ranges(bv)
+    failed: List[int] = []
     if ranges:
-        strings: Iterable[object] = _windowed_strings(getter, ranges, cancelled)
+        strings: Iterable[object] = _windowed_strings(getter, ranges, cancelled, failed)
     else:
         try:
             strings = getter() or []
         except Exception as exc:
-            log("debug", f"listing strings failed: {exc}")
-            return []
+            log("warn", f"listing strings failed, no GUID text is scanned: {exc}")
+            return [], True
     found: List[StringGuid] = []
+    truncated = False
     for number, string in enumerate(strings):
-        if number >= MAX_STRINGS or len(found) >= limit:
+        if number >= MAX_STRINGS:
+            log("warn", f"stopped after {MAX_STRINGS} strings; GUID text in later strings is not scanned")
+            truncated = True
+            break
+        if len(found) >= limit:
+            log("warn", f"stopped after {limit} GUIDs in strings")
+            truncated = True
             break
         if number % 4096 == 0 and _cancelled(cancelled):
             break
@@ -695,11 +715,21 @@ def find_string_guids(bv, database: GUIDDatabase, *, cancelled: CancelCallback =
             continue
         if not isinstance(text, str) or text.count("-") < 4:
             continue
-        for _offset, guid in guids_in_text(text):
+        in_text = guids_in_text(text, limit=MAX_GUIDS_PER_TEXT + 1)  # one more tells that some were left out
+        if len(in_text) > MAX_GUIDS_PER_TEXT:
+            log("warn", f"the string at {address:#x} holds more than {MAX_GUIDS_PER_TEXT} GUIDs; only the first "
+                        f"{MAX_GUIDS_PER_TEXT} are read")
+            truncated = True
+            in_text = in_text[:MAX_GUIDS_PER_TEXT]
+        if len(in_text) > limit - len(found):
+            log("warn", f"stopped after {limit} GUIDs in strings")
+            truncated = True
+            in_text = in_text[:limit - len(found)]
+        for _offset, guid in in_text:
             found.append(StringGuid(address, guid, database.lookup_all(guid), text))
-            if len(found) >= limit:
-                break
-    return found
+        if truncated and len(found) >= limit:
+            break
+    return found, truncated or bool(failed)
 
 
 def find_guid_occurrences(bv, guids: Iterable[GUID], database: GUIDDatabase, *, alignment: int = 1,
@@ -3119,7 +3149,12 @@ def run(bv, database: GUIDDatabase, options: RunOptions, *, functions: Optional[
                                                            cancelled=cancelled, limit=MAX_MATCHES)
         if options.scan_strings and not _cancelled(cancelled):
             _progress(progress, "reading strings")
-            result.strings = find_string_guids(bv, database, cancelled=cancelled)
+            result.strings, strings_truncated = _scan_string_guids(bv, database, cancelled=cancelled,
+                                                                   limit=MAX_STRING_GUIDS)
+            if strings_truncated and not _cancelled(cancelled):
+                result.notes.append(f"the scan of GUID text in strings is incomplete (a string list could not be "
+                                    f"read or a limit was reached); at least {len(result.strings)} GUIDs in "
+                                    "strings were found")
     calls: List[ComCall] = []
     owners: Dict[Tuple[int, str], object] = {}
     detail = _Resolution()
@@ -3402,8 +3437,8 @@ def define_interfaces(bv, names: Iterable[str]) -> Tuple[List[str], List[str], L
     """Define the interfaces ``names`` the view lacks: ``(defined, already present, failed with reason)``."""
     names = [name for name in dict.fromkeys(names) if name in KNOWN_VTABLES]
     types = TypeManager(bv)
-    present = sorted(name for name in names if types.exists(name))
-    with _undo_group(bv):
+    with _undo_group(bv):  # exists() imports type-library types into the view: part of this one undo step
+        present = sorted(name for name in names if types.exists(name))
         usable = types.ensure_interfaces(names)
     defined = sorted(name for name in usable if name not in present)
     failed = sorted(name for name in names if name not in usable)

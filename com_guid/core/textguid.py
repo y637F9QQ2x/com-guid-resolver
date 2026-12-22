@@ -26,6 +26,7 @@ __all__ = [
 
 MAX_STRING_CHARS = 1024
 MAX_GUIDS_PER_TEXT = 32
+_UTF8_MAX_BYTES = 4  # the longest UTF-8 encoding of one character
 # 8-4-4-4-12 hex digits, optionally in braces, not glued to further hex digits or dashes.
 _TEXT_GUID = re.compile(r"(?<![0-9A-Fa-f-])(\{?)([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-"
                         r"[0-9A-Fa-f]{12})(\}?)(?![0-9A-Fa-f-])")
@@ -54,6 +55,16 @@ def is_plausible_text(text: str) -> bool:
     return bool(text) and all(ch.isprintable() or ch == "\t" for ch in text)
 
 
+def _without_partial_utf8(body: bytes) -> bytes:
+    """``body`` without the bytes of a UTF-8 character that its end cuts short."""
+    for back in range(1, min(_UTF8_MAX_BYTES - 1, len(body)) + 1):
+        byte = body[-back]
+        if byte & 0xC0 != 0x80:  # not a continuation byte: the first byte of the last character
+            need = 1 if byte < 0xC0 else 2 if byte < 0xE0 else 3 if byte < 0xF0 else 4
+            return body[:-back] if need > back else body
+    return body
+
+
 def decode_c_string(data: object, *, wide: Optional[bool] = None, max_chars: int = MAX_STRING_CHARS) -> Optional[str]:
     """The NUL-terminated string at the start of ``data``; ``None`` if there is no printable one.
 
@@ -74,15 +85,24 @@ def decode_c_string(data: object, *, wide: Optional[bool] = None, max_chars: int
         limit = min(len(raw) - len(raw) % 2, 2 * max_chars)
         end = next((i for i in range(0, limit, 2) if raw[i] == 0 and raw[i + 1] == 0), None)
         body = raw[:end if end is not None else limit]
+        if end is None and len(body) >= 2 and 0xD8 <= body[-1] <= 0xDB:  # cut between the halves of a pair
+            body = body[:-2]
         try:
             text = body.decode("utf-16-le")
         except UnicodeDecodeError:
             return None
     else:
-        end = raw.find(b"\x00", 0, max_chars)
-        body = raw[:end if end >= 0 else min(len(raw), max_chars)]
+        # max_chars counts characters, and a UTF-8 character takes up to 4 bytes.
+        limit = min(len(raw), _UTF8_MAX_BYTES * max_chars)
+        end = raw.find(b"\x00", 0, limit)
+        body = raw[:end if end >= 0 else limit]
+        if end < 0:  # a cut string drops the incomplete character at the cut
+            body = _without_partial_utf8(body)
         try:
             text = body.decode("utf-8")
-        except UnicodeDecodeError:
-            return None
+        except UnicodeDecodeError as exc:
+            text = body[:exc.start].decode("utf-8")  # the bytes before the first bad one are valid
+            if len(text) < max_chars:  # the bad byte lies inside the string, not beyond the cap
+                return None
+        text = text[:max_chars]
     return text if is_plausible_text(text) else None

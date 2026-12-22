@@ -17,7 +17,8 @@ from . import bn_adapter as adapter
 from . import storage
 from .core import database as core_database
 from .core.comcalls import API_SPECS
-from .core.database import KIND_CLSID, KIND_GUID, KIND_IID, KIND_LIBID, GUIDDatabase, load_bundled, merged_database
+from .core.database import (KIND_CLSID, KIND_GUID, KIND_IID, KIND_LIBID, GUIDDatabase, GUIDInfo, load_bundled,
+                            merged_database)
 from .core.errors import ParseError
 from .core.guid import GUID
 from .core.report import database_markdown, results_markdown, results_plaintext, search_markdown
@@ -598,20 +599,37 @@ def _inside_function_refusal(bv, address: int, action: str) -> Optional[str]:
     return _notify(text + " Nothing was changed.", warning=True)
 
 
-def define_guid_command(bv, address: int) -> Optional[str]:
-    """Command: type and name the 16 bytes at the cursor as a GUID."""
+def _start_holding(bv, make: Callable[[], _CommandTask]) -> _CommandTask:
+    """Build and start the task of a command that has claimed the view already (the task releases it)."""
+    try:
+        task = make()
+        task.start()
+    except BaseException:
+        _release(bv)
+        raise
+    return task
+
+
+def define_guid_command(bv, address: int) -> Optional[_CommandTask]:
+    """Command: type and name the 16 bytes at the cursor as a GUID (the question is asked here; loading the
+    database and defining the GUID run in the background)."""
     if not _claim(bv):
         _refuse_busy()
         return None
     try:
-        return _define_guid(bv, address)
-    finally:
+        refused = _inside_function_refusal(bv, address, "Defining a GUID data variable") is not None
+    except BaseException:
         _release(bv)
-
-
-def _define_guid(bv, address: int) -> Optional[str]:
-    if _inside_function_refusal(bv, address, "Defining a GUID data variable") is not None:
+        raise
+    if refused:
+        _release(bv)
         return None
+    return _start_holding(bv, lambda: _CommandTask(bv, "defining a GUID", functools.partial(_define_guid, address),
+                                                   release=True))
+
+
+def _define_guid(address: int, task: _CommandTask) -> Optional[str]:
+    bv = task.bv
     selection = current_database(Options.from_settings(bv))
     result = adapter.define_guid_at(bv, address, selection.database)
     if result is None:
@@ -620,10 +638,15 @@ def _define_guid(bv, address: int) -> Optional[str]:
     return _notify(result.message())
 
 
-def identify_command(bv, address: int) -> str:
-    """Command: say which GUID (or property key, or GUID text) is at the cursor; changes nothing."""
-    selection = current_database(Options.from_settings(bv))
-    return _notify(adapter.identify_at(bv, address, selection.database))
+def identify_command(bv, address: int) -> _CommandTask:
+    """Command: say which GUID (or property key, or GUID text) is at the cursor; changes nothing (in the
+    background: the first use parses the bundled database)."""
+    return _start(_CommandTask(bv, "identifying a GUID", functools.partial(_identify, address)))
+
+
+def _identify(address: int, task: _CommandTask) -> str:
+    selection = current_database(Options.from_settings(task.bv))
+    return _notify(adapter.identify_at(task.bv, address, selection.database))
 
 
 _KIND_CHOICES = ((KIND_IID, "IID: an interface"), (KIND_CLSID, "CLSID: a class"),
@@ -652,15 +675,21 @@ def _text_or_none(value: object) -> Optional[str]:
     return text or None
 
 
-def name_guid_command(bv, address: int) -> Optional[str]:
-    """Command: name the GUID at the cursor and save the name in the first configured extra database."""
+def name_guid_command(bv, address: int) -> Optional[_CommandTask]:
+    """Command: name the GUID at the cursor and save the name in the first configured extra database (the
+    questions are asked here; loading, saving and defining run in the background)."""
     if not _claim(bv):
         _refuse_busy()
         return None
     try:
-        return _name_guid(bv, address)
-    finally:
+        work = _name_guid(bv, address)
+    except BaseException:
         _release(bv)
+        raise
+    if work is None:
+        _release(bv)
+        return None
+    return _start_holding(bv, lambda: _CommandTask(bv, "saving a GUID name", work, release=True))
 
 
 def _exceeds_database_limits(database: GUIDDatabase, compress: bool) -> bool:
@@ -672,7 +701,8 @@ def _exceeds_database_limits(database: GUIDDatabase, compress: bool) -> bool:
     return compress and len(database.to_bytes(compress=True)) > limit
 
 
-def _name_guid(bv, address: int) -> Optional[str]:
+def _name_guid(bv, address: int) -> Optional[Callable[[_CommandTask], Optional[str]]]:
+    """Ask what to save; the work that saves it (``None`` when nothing is to be saved)."""
     guid = adapter.read_guid(bv, address)
     if guid is None:
         _notify(f"16 bytes cannot be read at {address:#x}", warning=True)
@@ -689,10 +719,20 @@ def _name_guid(bv, address: int) -> Optional[str]:
     try:
         info = adapter.guid_info_from_input(kind, name)
     except ValueError as exc:
-        return _notify(f"Not saved: {exc}", error=True)
+        _notify(f"Not saved: {exc}", error=True)
+        return None
     path = _user_database_path(bv, options)
     if path is None:
         return None
+    risk = _inside_function_text(bv, address, "Defining a GUID data variable")
+    define = risk is None or (adapter.ui_enabled() and adapter.ask_yes_no(
+        MENU, f"{guid} will be saved as {info.symbol} in {path}.\n\n{risk}\n\nDefine the GUID there anyway?"))
+    return functools.partial(_save_guid_name, guid, info, path, address, risk, define)
+
+
+def _save_guid_name(guid: GUID, info: GUIDInfo, path: str, address: int, risk: Optional[str], define: bool,
+                    task: _CommandTask) -> str:
+    bv = task.bv
     try:
         database = storage.load_database(path) if os.path.exists(path) else GUIDDatabase(source=USER_DATABASE_SOURCE)
     except (OSError, ParseError) as exc:
@@ -709,9 +749,7 @@ def _name_guid(bv, address: int) -> Optional[str]:
                        "next to it)", error=True)
     _forget_extra_database(path)
     text = f"Saved {guid} as {info.symbol} in {path}."
-    risk = _inside_function_text(bv, address, "Defining a GUID data variable")
-    if risk is not None and not (adapter.ui_enabled() and adapter.ask_yes_no(
-            MENU, f"{text}\n\n{risk}\n\nDefine the GUID there anyway?")):
+    if not define:
         return _notify(f"{text} The GUID was not defined at 0x{address:x}: {risk} Define GUID Here can still do "
                        "it.", warning=True)
     selection = current_database(Options.from_settings(bv))
@@ -726,10 +764,11 @@ def _start(task: _CommandTask) -> _CommandTask:
     return task
 
 
-def define_interfaces_command(bv) -> _CommandTask:
+def define_interfaces_command(bv) -> Optional[_CommandTask]:
     """Command: define the common interface types that the view lacks (in the background: the first use parses
     the bundled interface catalog, and Binary Ninja parses the C definitions)."""
-    return _start(_CommandTask(bv, "defining interface types", _define_interfaces))
+    return _start_claimed(bv, lambda: _CommandTask(bv, "defining interface types", _define_interfaces,
+                                                   release=True))
 
 
 def _define_interfaces(task: _CommandTask) -> str:
@@ -765,7 +804,8 @@ def define_interface_command(bv) -> Optional[_CommandTask]:
     query = adapter.ask_text("Interface name (IWbemServices) or IID", f"{MENU}: define interface type")
     if query is None:
         return None
-    return _start(_CommandTask(bv, "defining an interface type", functools.partial(_define_interface, query)))
+    return _start_claimed(bv, lambda: _CommandTask(bv, "defining an interface type",
+                                                   functools.partial(_define_interface, query), release=True))
 
 
 def _define_interface(query: str, task: _CommandTask) -> str:

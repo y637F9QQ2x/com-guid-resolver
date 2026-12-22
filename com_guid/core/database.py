@@ -546,9 +546,13 @@ class GUIDDatabase:
                     and type(entry[1]) is int and isinstance(entry[2], str)):
                 raise ParseError(f"property key {number} must be [format id, property id, name]")
             try:
-                self.add_property_key(GUID.from_string(entry[0]), entry[1], entry[2])
+                fmtid = GUID.from_string(entry[0])
+                known = self._keys.get(fmtid, {}).get(entry[1])
+                self.add_property_key(fmtid, entry[1], entry[2])
             except ValueError as exc:
                 raise ParseError(f"property key {number}: {exc}") from None
+            if known is not None and known != entry[2]:  # a later name would be dropped without a word
+                raise ParseError(f"property key {number}: ({fmtid}, {entry[1]}) is already named {known!r}")
 
     def _read_progids(self, progids: object, max_entries: int) -> None:
         if not isinstance(progids, list):
@@ -559,9 +563,13 @@ class GUIDDatabase:
             if not (isinstance(entry, list) and len(entry) == 2 and all(isinstance(item, str) for item in entry)):
                 raise ParseError(f"ProgID {number} must be [progid, clsid]")
             try:
-                self.add_progid(entry[0], GUID.from_string(entry[1]))
+                clsid = GUID.from_string(entry[1])
+                known = self._progids.get(entry[0].lower())
+                self.add_progid(entry[0], clsid)
             except ValueError as exc:
                 raise ParseError(f"ProgID {number}: {exc}") from None
+            if known is not None and known[1] != clsid:  # a later CLSID would be dropped without a word
+                raise ParseError(f"ProgID {number}: {entry[0][:MAX_PROGID_LENGTH]!r} is already mapped to {known[1]}")
 
     @classmethod
     def from_bytes(cls, blob: object, *, max_bytes: int = MAX_DOCUMENT_BYTES,

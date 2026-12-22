@@ -429,3 +429,19 @@ def test_no_resolver_means_no_dynamic_targets(database):
     sample, user, _pointer = get_proc_address_sample()
     del sample.bv.auto_symbols[0]  # GetProcAddress is not imported
     assert run(sample.bv, database, functions=[user]).calls == []
+
+
+def test_define_interfaces_imports_library_types_inside_its_undo_group():
+    bv = cs.build_view(library_types=("IWbemLocator",))
+    seen = []
+    real = bv.import_library_type
+
+    def import_library_type(name, lib=None):
+        seen.append((str(name), bv.open_undo))
+        return real(name, lib)
+
+    bv.import_library_type = import_library_type
+    defined, present, failed = adapter.define_interfaces(bv, ["IWbemLocator"])
+    assert present == ["IWbemLocator"] and not failed and bv.imported_types == ["IWbemLocator"]
+    assert seen and all(state == "transaction" for _name, state in seen)  # one undo step, the import included
+    assert bv.undo_groups == 1

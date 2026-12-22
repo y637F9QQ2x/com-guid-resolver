@@ -666,7 +666,7 @@ def _text_argument(spec: ApiSpec, args: Sequence[Arg], read_text: Optional[TextR
     if spec.text is None or read_text is None or spec.text >= len(args):
         return None
     arg = args[spec.text]
-    if arg.kind != ARG_CONST or arg.value < 0:
+    if arg.kind != ARG_CONST or arg.value <= 0:  # 0 is a NULL pointer, not the address of a string
         return None
     try:
         text = read_text(arg.value)

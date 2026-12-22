@@ -483,3 +483,15 @@ def test_bundled_copies_are_independent(bundled):
 def test_third_party_notice_is_shipped():
     notice = (ROOT / "com_guid" / "data" / "LICENSE-win32metadata.txt").read_text(encoding="utf-8")
     assert "Copyright (c) Microsoft Corporation." in notice and "MIT License" in notice
+
+
+def test_conflicting_duplicate_property_keys_and_progids_are_refused():
+    fmtid = "F29F85E0-4FF9-1068-AB91-08002B27B3D9"
+    base = {"format": FORMAT_NAME, "version": FORMAT_VERSION, "entries": []}
+    same = GUIDDatabase.from_document(dict(base, propertykeys=[[fmtid, 2, "PKEY_Title"], [fmtid, 2, "PKEY_Title"]],
+                                           progids=[["My.App", str(LOCATOR_CLSID)], ["my.app", str(LOCATOR_CLSID)]]))
+    assert same.property_key_count == 1 and same.progid_count == 1  # exact duplicates are harmless
+    with pytest.raises(ParseError, match=r"property key 1: .* is already named 'PKEY_Title'"):
+        GUIDDatabase.from_document(dict(base, propertykeys=[[fmtid, 2, "PKEY_Title"], [fmtid, 2, "PKEY_Other"]]))
+    with pytest.raises(ParseError, match=r"ProgID 1: 'MY.APP' is already mapped to"):
+        GUIDDatabase.from_document(dict(base, progids=[["My.App", str(LOCATOR_CLSID)], ["MY.APP", str(IUNKNOWN)]]))

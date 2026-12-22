@@ -335,3 +335,72 @@ def test_a_more_specific_variable_type_wins_over_an_earlier_fact(database):
     calls = [c for _f, c in a.run(lambda found: adapter.resolve_call(found.site, lambda x: adapter.read_guid(bv, x),
                                                                      database, spec=found.spec))]
     assert [c.spec.name for c in calls] == [QUERY_INTERFACE, "IWbemServices::GetObject"]
+
+
+def test_a_failed_string_window_is_logged_and_the_scan_goes_on(database, monkeypatch):
+    bv = bn.BinaryView(bytes(0x400), start=0x1000)
+    bv.add_string(0x1000, "{3E5FC7F9-9A51-4367-9063-A120244FBEC7}")
+    bv.add_string(0x1300, "{3E5FC7F9-9A51-4367-9063-A120244FBEC7}")
+    real = bv.get_strings
+
+    def get_strings(start=None, length=None):
+        if start == 0x1000:
+            raise RuntimeError("window failed")
+        return real(start, length)
+
+    monkeypatch.setattr(bv, "get_strings", get_strings)
+    monkeypatch.setattr(adapter, "STRING_WINDOW", 0x100)
+    monkeypatch.setattr(adapter, "STRING_WINDOW_OVERLAP", 0)
+    found, truncated = adapter._scan_string_guids(bv, database, cancelled=None, limit=adapter.MAX_STRING_GUIDS)
+    assert [s.address for s in found] == [0x1300] and truncated  # the later window was still listed
+    assert any(level == "warn" and "listing strings at 0x1000 failed" in text for level, text, _n in bn.LOG)
+
+    class Failing:
+        def get_strings(self):
+            raise RuntimeError("no strings")
+
+    assert adapter._scan_string_guids(Failing(), database, cancelled=None, limit=10) == ([], True)
+
+
+def test_string_scan_limits_are_logged_and_flagged(database, monkeypatch):
+    bv = bn.BinaryView(bytes(0x400), start=0x1000)
+    for number in range(4):
+        bv.add_string(0x1100 + 0x40 * number, "{3E5FC7F9-9A51-4367-9063-A120244FBEC7}")
+    assert adapter._scan_string_guids(bv, database, cancelled=None, limit=10)[1] is False  # complete
+    found, truncated = adapter._scan_string_guids(bv, database, cancelled=None, limit=2)
+    assert len(found) == 2 and truncated
+    assert any(level == "warn" and "stopped after 2 GUIDs in strings" in text for level, text, _n in bn.LOG)
+    bn.LOG.clear()
+    monkeypatch.setattr(adapter, "MAX_STRINGS", 3)
+    found, truncated = adapter._scan_string_guids(bv, database, cancelled=None, limit=10)
+    assert len(found) == 3 and truncated
+    assert any(level == "warn" and "stopped after 3 strings" in text for level, text, _n in bn.LOG)
+
+
+def test_a_string_with_more_guids_than_are_read_is_flagged(database):
+    bv = bn.BinaryView(bytes(0x2000), start=0x1000)
+    many = " ".join(f"{{3E5FC7F9-9A51-4367-9063-{number:012X}}}" for number in range(adapter.MAX_GUIDS_PER_TEXT + 3))
+    bv.add_string(0x1000, many, wide=False)
+    found, truncated = adapter._scan_string_guids(bv, database, cancelled=None, limit=adapter.MAX_STRING_GUIDS)
+    assert len(found) == adapter.MAX_GUIDS_PER_TEXT and truncated
+    assert any(level == "warn" and f"holds more than {adapter.MAX_GUIDS_PER_TEXT} GUIDs" in text
+               for level, text, _n in bn.LOG)
+    exact = " ".join(f"{{3E5FC7F9-9A51-4367-9063-{number:012X}}}" for number in range(adapter.MAX_GUIDS_PER_TEXT))
+    bv = bn.BinaryView(bytes(0x2000), start=0x1000)
+    bv.add_string(0x1000, exact, wide=False)
+    found, truncated = adapter._scan_string_guids(bv, database, cancelled=None, limit=adapter.MAX_STRING_GUIDS)
+    assert len(found) == adapter.MAX_GUIDS_PER_TEXT and not truncated  # exactly the cap: nothing left out
+
+
+def test_an_incomplete_string_scan_is_noted_in_the_run_report(database, monkeypatch):
+    bv = cs.build_view()
+    bv.add_string(cs.DATA + 0x10, "{3E5FC7F9-9A51-4367-9063-A120244FBEC7}")
+    bv.add_string(cs.DATA + 0x60, "{3E5FC7F9-9A51-4367-9063-A120244FBEC8}")
+    monkeypatch.setattr(adapter, "MAX_STRING_GUIDS", 1)
+    result = adapter.run(bv, database, adapter.RunOptions(), preview=True)
+    assert len(result.strings) == 1
+    assert any("GUID text in strings is incomplete" in note and "at least 1 GUIDs in strings" in note
+               for note in result.notes)
+    monkeypatch.setattr(adapter, "MAX_STRING_GUIDS", 10)
+    complete = adapter.run(bv, database, adapter.RunOptions(), preview=True)
+    assert len(complete.strings) == 2 and not any("GUID text in strings" in note for note in complete.notes)

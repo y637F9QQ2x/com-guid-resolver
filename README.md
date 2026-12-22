@@ -218,6 +218,13 @@ are added from fallback definitions with the Windows SDK sizes (`VARIANT` is
 are declared but not defined until they are needed. Existing types are never
 redefined. Only the interfaces a run needs are defined.
 
+## Installation
+
+Install it from the Extension Manager (`Plugins > Manage Extensions`), or
+clone this repository into the Binary Ninja user plugin folder
+(`Plugins > Open Plugin Folder...`) and restart Binary Ninja. It needs Binary
+Ninja build 10601 or later with Python 3 and no other packages.
+
 ## Commands
 
 Under **Plugins > COM GUID Resolver**, and in the context menu of an address
@@ -237,12 +244,14 @@ or a function where noted:
 | Show GUID Database Summary | Sources and sizes of the bundled and configured databases, including configured files that could not be loaded and why. |
 | Remove COM GUID Resolver Annotations | Remove everything earlier runs wrote: the plugin's symbols and data variables, `[com-guid]` comment lines (other comment text is kept), the variables it typed or renamed, and the `COM call` tags. The interface and helper types it defined stay, since other annotations may use them, and so do the prototypes it gave an exported `DllGetClassObject`/`DllCanUnloadNow`. Asks first, then runs as a cancellable background task; one undo step, so a cancelled removal changes nothing. |
 
-*Define Common Interface Types*, *Define Interface Type...* and *Show GUID
-Database Summary* also run in the background (the first use parses the bundled
-interface catalog). While a run, a removal, *Define GUID Here* or *Name GUID
-Here...* is changing a view, another of them on the same view is refused with
-a message, so that their records of what the plugin wrote do not overwrite
-each other.
+*Identify GUID Here*, *Define GUID Here*, *Name GUID Here...*, *Define Common
+Interface Types*, *Define Interface Type...* and *Show GUID Database Summary*
+also run in the background after their questions (the first use parses the
+bundled databases and interface catalog). While a run, a removal, *Define GUID
+Here*, *Name GUID Here...* or one of the two interface type commands is
+changing a view, another of them on the same view is refused with a message,
+so that their records of what the plugin wrote and their undo steps do not
+mix.
 
 **Where results appear.** Runs open a Markdown report (setting `showReport`)
 whose addresses are links: a click navigates to the GUID or the call. The

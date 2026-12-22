@@ -399,3 +399,20 @@ def test_iid_null_naming():
     qi = resolve_call(CallSite(1, QUERY_INTERFACE, (Arg.other(), Arg.const(0x1050), Arg.address_of("o"))),
                       lambda a: NULL_GUID, database())
     assert qi is None  # QueryInterface for IID_NULL is no real call
+
+
+def test_a_null_text_argument_is_not_read():
+    asked = []
+
+    def anything(address):  # a view mapped at 0 would have text there
+        asked.append(address)
+        return "{4590F811-1D3A-11D0-891F-00AA004B2E24}"
+
+    db = database()
+    for api, args in (("CLSIDFromString", (Arg.const(0), Arg.address_of("c"))),
+                      ("CLSIDFromProgID", (Arg.const(0), Arg.address_of("c"))),
+                      ("CoGetObject", (Arg.const(0), Arg.const(0), Arg.const(0x1020), Arg.address_of("o")))):
+        call = resolve_call(CallSite(1, api, args), read, db, read_text=anything)
+        assert call.produced is None or call.produced.guid is None
+        assert call.clsid is None or call.clsid.guid is None
+    assert asked == []  # 0 is a NULL pointer, never the address of a string

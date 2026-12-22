@@ -257,20 +257,31 @@ def results_plaintext(title: str, *, context: Sequence[str] = (), annotations: S
     lines += ["", f"GUIDs ({len(annotations)}):"]
     for row in _annotation_rows(annotations, False)[:MAX_REPORT_ROWS]:
         lines.append("  " + "  ".join(c for c in row if c))
+    lines += _plaintext_more(len(annotations))
     lines += ["", f"COM calls ({len(calls)}):"]
     if not calls and no_calls_reason:
         lines.append(f"  {no_calls_reason}")
     for row in _call_rows(calls, False)[:MAX_REPORT_ROWS]:
         lines.append("  " + "  ".join(c for c in row if c))
+    lines += _plaintext_more(len(calls))
     if strings:
         lines += ["", f"GUIDs in strings ({len(strings)}):"]
         for row in _string_rows(strings, False)[:MAX_REPORT_ROWS]:
             lines.append("  " + "  ".join(c for c in row if c))
+        lines += _plaintext_more(len(strings))
     if candidates:
         lines += ["", f"Unknown GUID-like values ({len(candidates)}):"]
         for address, guid in list(candidates)[:MAX_REPORT_ROWS]:
             lines.append(f"  0x{address:x}  {guid}  version {guid.version}")
+        lines += _plaintext_more(len(candidates))
     return "\n".join(lines) + "\n"
+
+
+def _plaintext_more(total: int) -> List[str]:
+    """The line that tells a plain-text reader how many rows a capped section left out (none when nothing was)."""
+    if total <= MAX_REPORT_ROWS:
+        return []
+    return [f"  ... {total - MAX_REPORT_ROWS} more rows not shown (showing the first {MAX_REPORT_ROWS})"]
 
 
 def _occurrence_cell(addresses: Sequence[int]) -> object:

@@ -1,9 +1,9 @@
 # COM GUID Resolver
 
-A Binary Ninja plugin that names the COM GUIDs in a binary (IIDs, CLSIDs,
-LIBIDs, service IDs, known folder IDs, property keys and the other GUID
-constants of the Windows SDK) and gives the interface pointers that COM
-calls return their interface type, along whole call chains:
+COM GUID Resolver names the COM GUIDs in a binary (IIDs, CLSIDs, LIBIDs,
+service IDs, known folder IDs, property keys and the other GUID constants of
+the Windows SDK) and gives the interface pointers that COM calls return their
+interface type, along whole call chains:
 
 ```
 CoCreateInstance(CLSID_WbemLocator, IID_IWbemLocator)  -> pWbemLocator: IWbemLocator*
@@ -12,17 +12,16 @@ pWbemServices->ExecQuery(...)                          -> pEnumWbemClassObject: 
 pEnumWbemClassObject->Next(...)                        -> pWbemClassObject: IWbemClassObject*
 ```
 
-Everything described below is implemented and covered by the test suite in
-`tests/`.
-
 ## What a run does
 
-**Plugins > COM GUID Resolver > Resolve GUIDs and COM Calls** runs as a
+*Plugins > COM GUID Resolver > Resolve GUIDs and COM Calls* runs as a
 background task (cancellable; a cancelled run changes nothing, also while it
-is applying) and makes all its changes in one undo step. **Preview GUIDs and
-COM Calls (No Changes)** shows the same report without changing anything.
+is applying) and makes all its changes in one undo step. *Preview GUIDs and
+COM Calls (No Changes)* shows the same report without changing anything.
 
-**Known GUIDs.** All readable segments are searched for the 16-byte in-memory
+### Known GUIDs
+
+All readable segments are searched for the 16-byte in-memory
 form of the 15,441 GUIDs of the bundled database (see below), at addresses
 that are a multiple of the `alignment` setting (default 4, which is how
 compilers place GUIDs). Each match becomes a data variable of type `IID`,
@@ -41,14 +40,18 @@ like `PKEY_Title`.
 - Matches that lie inside a function are skipped.
 - The null GUID is never matched.
 
-**GUIDs in strings.** The view's strings are searched for GUIDs written as
+### GUIDs in strings
+
+The view's strings are searched for GUIDs written as
 text (`{8-4-4-4-12}` or `8-4-4-4-12`), such as the elevation moniker
 `Elevation:Administrator!new:{3E5FC7F9-...}` or
 `Software\Classes\CLSID\{...}\InprocServer32`. Strings with known GUIDs get a
 comment like `[com-guid] CLSID_CMSTPLUA in string`; all of them are listed in
 the report (setting `scanStrings`).
 
-**COM calls.** Functions that reference a supported API or a found IID are
+### COM calls
+
+Functions that reference a supported API or a found IID are
 read at the MLIL level. Supported are about 1,100 functions:
 
 - every exported function of win32metadata that takes a GUID (a CLSID, IID,
@@ -92,7 +95,7 @@ for a global also from a call in another function of the run (that function
 is then analysed again), or from the types: the variable's type, the
 global's data-variable type (such as the `ITaskService*` a previous run
 gave `g_pTaskService`) or the type Binary Ninja gives the expression (a
-member of a typed structure). `QueryInterface` additionally needs the object
+member of a typed structure). `QueryInterface` also needs the object
 whose vtable is used to be the call's `This` argument, and an IID that the
 database knows or that is a well-formed GUID.
 
@@ -135,8 +138,7 @@ For each call:
   handled the same way. With `renameVariables` off the variables are typed
   but keep their names; this also applies to the GUID stack variables
   (`clsid_WbemLocator`), `MULTI_QI` arrays and wrapper parameters. An
-  out-pointer
-  that is a global address gets a data variable and a `g_pWbemLocator`
+  out-pointer that is a global address gets a data variable and a `g_pWbemLocator`
   symbol, but only when the address is mapped, pointer-aligned and in a
   writable (or at least not executable) segment. Variables the user defined
   are not changed. When one variable receives several interfaces, it is typed
@@ -151,7 +153,9 @@ view, its platform or its type libraries already have; the bundled vtable
 (see below); otherwise `IUnknown*` (setting `fallbackIUnknown`), whose three
 methods every COM interface starts with.
 
-**Wrapper functions.** When a function passes its own parameters on as the
+### Wrapper functions
+
+When a function passes its own parameters on as the
 CLSID, IID or out-pointer of a COM call (`HRESULT Create(REFCLSID c, REFIID i,
 void** pp) { return CoCreateInstance(c, 0, CLSCTX_ALL, i, pp); }`), its
 parameters are typed `REFCLSID rclsid`, `REFIID riid`, `void** ppv`, and the
@@ -160,7 +164,9 @@ calls of it are resolved like calls of the API (two levels deep; setting
 (`CreateLocator(void** pp)` calling `CoCreateInstance(..., &IID_IWbemLocator,
 pp)`), the out-parameter is typed `IWbemLocator** ppWbemLocator`.
 
-**Re-running.** The plugin records in the view's metadata what produced each
+### Re-running
+
+The plugin records in the view's metadata what produced each
 of its annotations: the database scan, a call (by address), or *Define GUID
 Here*. A later run removes an annotation (symbol, data variable, comment line,
 tag or variable type) only when it examined that origin again and no longer
@@ -176,7 +182,9 @@ definitions made with *Define GUID Here* or *Name GUID Here* stay until then.
 When a call disappears (the code was patched), everything it annotated goes
 with it.
 
-**COM servers.** An exported `DllGetClassObject` gets the prototype
+### COM servers
+
+An exported `DllGetClassObject` gets the prototype
 `HRESULT DllGetClassObject(REFCLSID rclsid, REFIID riid, void** ppv)` (and
 `DllCanUnloadNow` its own), and the GUIDs it compares `rclsid` and `riid` with
 (calls such as `IsEqualGUID(rclsid, &CLSID_X)` and inlined comparisons) are
@@ -253,10 +261,10 @@ changing a view, another of them on the same view is refused with a message,
 so that their records of what the plugin wrote and their undo steps do not
 mix.
 
-**Where results appear.** Runs open a Markdown report (setting `showReport`)
-whose addresses are links: a click navigates to the GUID or the call. The
-single-step commands show their result in a message box and in the log
-(**View > Log**). Every change can be undone with **Edit > Undo**; after the
+Runs open a Markdown report (setting `showReport`) whose addresses are links:
+a click navigates to the GUID or the call. The single-step commands show their
+result in a message box and in the log (*View > Log*). Every change can be
+undone with *Edit > Undo*; after the
 database has been saved and reopened, use *Remove COM GUID Resolver
 Annotations* instead.
 
@@ -295,20 +303,25 @@ annotated from it.
 
 ## The report
 
-The report lists the database and the settings used, the supported APIs
-present in the view (with the number of import slots, thunks or named
-functions that stand for one, when there are several), how many functions
-and call sites were examined, the changes made (counts that are zero are left out;
-an annotation that is already exactly in place is not written again and is
-counted only under *annotations already in place*, so a re-run on an
-unchanged view reports no changes),
-notes (variables that receive conflicting interfaces, wrappers that were
-followed, settings that are off), and tables of GUIDs (with what was done for
-each: named, existing name kept, skipped inside a function ...), COM calls
-(with the type and variable given to each out-pointer), GUIDs in strings and,
-optionally, GUID-like values. When no call was found, it says whether call
-analysis is switched off (`resolveCalls`), no supported API is imported at
-all, or calls exist but none could be read.
+The report lists:
+
+- the database and the settings used;
+- the supported APIs present in the view (with the number of import slots,
+  thunks or named functions that stand for one, when there are several);
+- how many functions and call sites were examined;
+- the changes made, leaving out counts that are zero. An annotation that is
+  already exactly in place is not written again and is counted only under
+  *annotations already in place*, so a re-run on an unchanged view reports
+  zero changes;
+- notes on variables that receive conflicting interfaces, wrappers that were
+  followed and settings that are off;
+- tables of GUIDs (with what was done for each: named, existing name kept,
+  skipped inside a function ...), COM calls (with the type and variable given
+  to each out-pointer), GUIDs in strings and, optionally, GUID-like values.
+
+When no call was found, the report says whether call analysis is switched off
+(`resolveCalls`), no supported API is imported at all, or calls exist but none
+could be read.
 
 ## The GUID database
 
@@ -344,7 +357,7 @@ identifier without the kind prefix, for `GUID` it is the whole symbol.
 missing or malformed is skipped, and the report and the database summary say
 which file and why.
 
-**Your own machine's names.** `tools/registry_db.py` writes the CLSIDs,
+`tools/registry_db.py` writes the CLSIDs,
 interfaces, type libraries and ProgIDs registered under `HKEY_CLASSES_ROOT`
 of the Windows machine it runs on into such a file (it only reads the
 registry):

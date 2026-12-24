@@ -49,7 +49,7 @@ def get_folder_through_global(f, folder, address=GLOBAL, at=0x20):
                                                                          cs.address_of(folder)])]
 
 
-# --------------------------------------------------------------------------- interfaces in globals (issue 5)
+# --------------------------------------------------------------------------- interfaces in globals
 
 
 def test_methods_on_a_global_in_the_same_function(database):
@@ -216,7 +216,7 @@ def test_object_keys(database):
     assert analysis.object_key(cs.load(cs.load(cs.const(4))), None) is None  # a load of a load: unknown holder
 
 
-# --------------------------------------------------------------------------- interfaces returned as values (issue 3)
+# --------------------------------------------------------------------------- interfaces returned as values
 
 
 def test_an_interface_returned_as_the_value(database):
@@ -269,7 +269,7 @@ def test_a_plain_guid_api_names_its_folder_id(database):
     assert function.user_vars == {}
 
 
-# --------------------------------------------------------------------------- IID_NULL (issue 6)
+# --------------------------------------------------------------------------- IID_NULL
 
 
 def test_iid_null_arguments_are_named(database):
@@ -295,7 +295,7 @@ def test_iid_null_arguments_are_named(database):
     assert zeros not in sample.bv.user_symbols and result.annotations == []
 
 
-# --------------------------------------------------------------------------- renameVariables (issue 9)
+# --------------------------------------------------------------------------- renameVariables
 
 
 def test_rename_variables_off_keeps_every_variable_name(database):
@@ -364,7 +364,7 @@ def test_wrapper_parameters_keep_their_names_when_renaming_is_off(database):
     assert var_types(helper) == {"arg1": "REFCLSID", "arg2": "REFIID", "arg3": "void**"}
 
 
-# --------------------------------------------------------------------------- wrappers with a fixed IID (issue 12)
+# --------------------------------------------------------------------------- wrappers with a fixed IID
 
 
 def test_a_wrapper_with_a_fixed_iid_gets_a_typed_out_parameter(database):
@@ -383,7 +383,7 @@ def test_a_wrapper_with_an_interface_outside_the_catalog_falls_back_to_void(data
     assert adapter._wrapper_out_type(adapter.ApiSpec("Make", out=0), types) == ("void**", "ppv")
 
 
-# --------------------------------------------------------------------------- GetProcAddress globals in one function (11)
+# --------------------------------------------------------------------------- GetProcAddress globals in one function
 
 
 def get_proc_address_sample():

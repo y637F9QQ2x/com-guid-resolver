@@ -934,7 +934,7 @@ def test_the_writes_of_a_call_are_computed_once_per_analysis(database, monkeypat
     assert sorted(seen) == call_indexes[:-1]  # each preceding call once, although later sites scanned it again
 
 
-# --------------------------------------------------------------------------- remediation regressions
+# --------------------------------------------------------------------------- regressions
 
 
 def _forwarder(sample, f, rclsid, riid, ppv, operation=bn.MediumLevelILOperation.MLIL_CALL):

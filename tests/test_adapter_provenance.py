@@ -37,7 +37,7 @@ def origins(bv):
     return dict(adapter._load_state(bv).origins)
 
 
-# --------------------------------------------------------------------------- the regression (issue 1)
+# --------------------------------------------------------------------------- the manual definitions that whole-view runs keep
 
 
 def test_manual_definitions_survive_whole_view_runs(database):
@@ -79,7 +79,7 @@ def test_manual_definition_at_a_scanned_address_keeps_both_origins(database):
     assert result.summary.stale_removed == 6  # the other six scanned GUIDs are no longer known
 
 
-# --------------------------------------------------------------------------- settings that do not re-examine (issue 4)
+# --------------------------------------------------------------------------- settings that do not re-examine
 
 
 @pytest.mark.parametrize("options", [dict(resolve_calls=False), dict(name_unknown_guids=False), dict(alignment=16),

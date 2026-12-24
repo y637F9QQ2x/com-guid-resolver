@@ -112,7 +112,7 @@ def test_preview_without_typing_variables(database):
     assert all(c.type_name is None for c in result.calls)
 
 
-# --------------------------------------------------------------------------- the empty call table (issue 2)
+# --------------------------------------------------------------------------- the empty call table
 
 
 def test_no_calls_reason_when_call_analysis_is_off(database):

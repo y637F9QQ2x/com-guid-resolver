@@ -96,8 +96,8 @@ IDs (for example `CLSID_KSDATAFORMAT_SUBTYPE_PCM`); they are stored with kind
 Validation done when the file was first generated: 21 GUIDs with their names
 from the Windows SDK headers (IUnknown, IDispatch, IClassFactory, the WMI,
 Task Scheduler, BITS and shell interfaces and classes) are present (the test
-suite checks them again), and on the generating machine (Windows 11, build
-10.0.26300) 3297 of the database IIDs are registered under
+suite checks them again), and on the generating machine (Windows 11) 3297 of
+the database IIDs are registered under
 `HKEY_CLASSES_ROOT\Interface`; for 3245 of them the registry name equals a
 database name, the other 52 registry names are descriptive texts such as
 `IAzScope interface` or `AVIFile Interface 1.22`.
@@ -163,7 +163,7 @@ applications. 35 names for 35 GUIDs (34 of them not in win32metadata) and
 
 Every CLSID, IID and ProgID except the Office ones was read from
 `HKEY_CLASSES_ROOT` (`CLSID\{...}`, `Interface\{...}`, `<ProgID>\CLSID`) of
-Windows 11 build 10.0.26300; class names follow the registry's own name or
+a Windows 11 machine; class names follow the registry's own name or
 ProgID. The Office application CLSIDs (`Excel.Application`
 `{00024500-0000-0000-C000-000000000046}`, `Word.Application`
 `{000209FF-0000-0000-C000-000000000046}`, `Outlook.Application`

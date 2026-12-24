@@ -1,9 +1,9 @@
 # COM GUID Resolver
 
-COM GUID Resolver names the COM GUIDs in a binary (IIDs, CLSIDs, LIBIDs,
-service IDs, known folder IDs, property keys and the other GUID constants of
-the Windows SDK) and gives the interface pointers that COM calls return their
-interface type, along whole call chains:
+COM GUID Resolver names the COM GUIDs in a binary open in Binary Ninja
+(IIDs, CLSIDs, LIBIDs, service IDs, known folder IDs, property keys and the
+other GUID constants of the Windows SDK) and gives the interface pointers
+that COM calls return their interface type, along whole call chains:
 
 ```
 CoCreateInstance(CLSID_WbemLocator, IID_IWbemLocator)  -> pWbemLocator: IWbemLocator*
@@ -235,7 +235,7 @@ Ninja build 10601 or later with Python 3 and no other packages.
 
 ## Commands
 
-Under **Plugins > COM GUID Resolver**, and in the context menu of an address
+Under *Plugins > COM GUID Resolver*, and in the context menu of an address
 or a function where noted:
 
 | Command | Effect |
@@ -309,10 +309,10 @@ The report lists:
 - the supported APIs present in the view (with the number of import slots,
   thunks or named functions that stand for one, when there are several);
 - how many functions and call sites were examined;
-- the changes made, leaving out counts that are zero. An annotation that is
+- the changes made, leaving out counts that are zero (an annotation that is
   already exactly in place is not written again and is counted only under
   *annotations already in place*, so a re-run on an unchanged view reports
-  zero changes;
+  no changes);
 - notes on variables that receive conflicting interfaces, wrappers that were
   followed and settings that are off;
 - tables of GUIDs (with what was done for each: named, existing name kept,
